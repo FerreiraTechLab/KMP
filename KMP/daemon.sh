@@ -6,6 +6,20 @@ aria2_binary=${2:-aria2c}
 state_dir=${3:-"$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/conf/daemon"}
 download_dir=${4:-"$state_dir/downloads"}
 
+# Run a command detached from the session that started it, so closing KMP or a game does not
+# take it down. Use only in the background (`detached cmd &`): it execs, so `$!` is the PID of
+# the command itself. AmberELEC's BusyBox has no setsid; nohup at least ignores the hangup.
+detached() {
+  if command -v setsid >/dev/null 2>&1; then
+    exec setsid "$@"
+  elif command -v nohup >/dev/null 2>&1; then
+    exec nohup "$@"
+  else
+    trap '' HUP
+    exec "$@"
+  fi
+}
+
 pid_file="$state_dir/pid"
 secret_file="$state_dir/rpc.secret"
 env_file="$state_dir/rpc.env"
@@ -24,7 +38,7 @@ python_binary=${KMP_PYTHON:-}
 if [ -z "$python_binary" ]; then
   python_binary=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
 fi
-daemon_version=15
+daemon_version=16
 
 backend_identity() {
   resolved=$aria2_binary
@@ -110,7 +124,7 @@ start_mapper() {
     esac
   fi
   stop_mapper
-  setsid "$python_binary" "$mapper_script" --port "$listen_port" \
+  detached "$python_binary" "$mapper_script" --port "$listen_port" \
     --state "$mapper_state_file" >> "$log_file" 2>&1 < /dev/null &
   printf '%s\n' "$!" > "$mapper_pid_file"
 }
@@ -127,7 +141,7 @@ start_monitor() {
   stop_monitor
   seed_threshold=$(read_setting seed_battery_min 30)
   case "$seed_threshold" in ''|*[!0-9]*) seed_threshold=30 ;; esac
-  setsid "$python_binary" "$monitor_script" --rpc "http://127.0.0.1:${rpc_port}/jsonrpc" \
+  detached "$python_binary" "$monitor_script" --rpc "http://127.0.0.1:${rpc_port}/jsonrpc" \
     --secret "$rpc_secret" --threshold "$seed_threshold" \
     --state "$state_dir/battery-paused.json" \
     >> "$monitor_log_file" 2>&1 < /dev/null &
@@ -195,14 +209,14 @@ case "$command_name" in
     fi
     case "$memory_limit" in ''|*[!0-9]*) memory_limit=0 ;; esac
     if is_kmp_torrentd; then
-      setsid "$aria2_binary" \
+      detached "$aria2_binary" \
         --rpc-listen="127.0.0.1:${rpc_port}" --rpc-secret="$rpc_secret" \
         --state-dir="$state_dir/torrentd" --data-dir="$download_dir" \
         --listen-port="$listen_port" --upload-limit="$upload_limit" \
         --download-limit="$download_limit" --memory-limit="$memory_limit" \
         < /dev/null >> "$log_file" 2>&1 &
     else
-      setsid "$aria2_binary" \
+      detached "$aria2_binary" \
         --enable-rpc=true --rpc-listen-all=false \
         --rpc-listen-port="$rpc_port" --rpc-secret="$rpc_secret" \
         --input-file="$session_file" --save-session="$session_file" \

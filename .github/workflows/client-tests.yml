@@ -31,7 +31,9 @@ jobs:
       - run: python3 tests/diagnostic.py
       - run: python3 tests/community_node.py
       - run: python3 tests/install.py
+      - run: python3 tests/ssh_check.py
       - run: bash -n KMP.sh KMP/daemon.sh
+      - run: bash tests/daemon.sh
 
   torrent-engine:
     runs-on: ubuntu-latest

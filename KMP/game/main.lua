@@ -31,9 +31,30 @@ local COMMUNITY_SETTINGS = os.getenv("KMP_COMMUNITY_SETTINGS") or ""
 local COMMUNITY_DIRECTORY = os.getenv("KMP_COMMUNITY_DIRECTORY") or ""
 local RPC_ENDPOINT = os.getenv("KMP_ARIA2_RPC") or ""
 local RPC_SECRET = os.getenv("KMP_ARIA2_SECRET") or ""
+-- Resultado do ssh_check.py, que o KMP.sh roda em segundo plano ao abrir.
+local SSH_STATUS = os.getenv("KMP_SSH_STATUS") or ""
+local SSH_WARNING_OFF = (SSH_STATUS:match("^(.*)/[^/]+$") or "") ~= "" and
+    SSH_STATUS:match("^(.*)/[^/]+$") .. "/ssh-warning-off" or ""
+local SSH_GUIDE = "kpm-ferreiratechlab.web.app/docs/client/ssh"
 
-local sdPaths = { "/roms/ports", "/roms2/ports" }
-local sdLabels = { "SD1 (/roms)", "SD2 (/roms2)" }
+-- Destinos dos ports, calculados pelo KMP.sh a partir da pasta em que o PortMaster colocou o KMP.
+-- sdLaunchers difere de sdPaths só no muOS: lá os .sh vão para <cartão>/ROMS/Ports.
+local sdPaths, sdLaunchers, sdLabels = {}, {}, {}
+for index = 1, 2 do
+    local base = os.getenv("KMP_PORTS_" .. index) or ""
+    if base ~= "" then
+        sdPaths[#sdPaths + 1] = base
+        sdLaunchers[#sdPaths] = (os.getenv("KMP_LAUNCHERS_" .. index) or "") ~= "" and
+            os.getenv("KMP_LAUNCHERS_" .. index) or base
+        sdLabels[#sdPaths] = os.getenv("KMP_PORTS_LABEL_" .. index) or ("SD" .. index)
+    end
+end
+if #sdPaths == 0 then
+    sdPaths = { "/roms/ports", "/roms2/ports" }
+    sdLaunchers = { "/roms/ports", "/roms2/ports" }
+    sdLabels = { "SD1 (/roms)", "SD2 (/roms2)" }
+end
+local LEGACY_PORTS = os.getenv("KMP_LEGACY_PORTS") or ""
 local currentSd = 1
 local scrollY = 0
 local scrollTarget = 0
@@ -130,6 +151,60 @@ local restartPopupTimer = 0
 local showClientUpdatePopup = false
 -- Download pendente de um port que o autor não listou para este firmware: {game, peerOnly}.
 local firmwareWarning = nil
+-- SSH exposto com a senha padrão do firmware: {accounts = {"root"}}. A verificação demora alguns
+-- segundos (yescrypt), então o resultado é lido assim que aparecer, por até um minuto e meio.
+local sshWarning = nil
+local sshCheck = {done = SSH_STATUS == "" or TEST_MODE, nextPoll = 0, giveUpAt = nil}
+
+local function sshWarningDisabled()
+    if SSH_WARNING_OFF == "" then return false end
+    local handle = io.open(SSH_WARNING_OFF, "r")
+    if handle then handle:close(); return true end
+    return false
+end
+
+-- Só a senha padrão confirmada vira aviso; "unknown" (sem acesso ao /etc/shadow) fica no diagnóstico.
+local function applySshStatus(status)
+    if type(status) ~= "table" or status.risk ~= "default_password" or status.listening ~= true then
+        return
+    end
+    if sshWarningDisabled() then return end
+    local accounts = {}
+    for _, account in ipairs(type(status.defaultAccounts) == "table" and status.defaultAccounts or {}) do
+        if type(account) == "string" and account:match("^[%w_.-]+$") then accounts[#accounts + 1] = account end
+    end
+    if #accounts == 0 then return end
+    sshWarning = {accounts = accounts}
+end
+
+local function pollSshCheck(now)
+    if sshCheck.done or now < sshCheck.nextPoll then return end
+    -- love.timer.getTime() não começa em zero ao abrir; o prazo conta da primeira consulta.
+    sshCheck.giveUpAt = sshCheck.giveUpAt or now + 90
+    sshCheck.nextPoll = now + 1
+    local handle = io.open(SSH_STATUS, "r")
+    if not handle then
+        if now > sshCheck.giveUpAt then sshCheck.done = true end
+        return
+    end
+    local content = handle:read("*a")
+    handle:close()
+    sshCheck.done = true
+    local ok, status = pcall(Json.decode, content)
+    if ok then applySshStatus(status) end
+end
+
+local function dismissSshWarning(forever)
+    sshWarning = nil
+    if not forever then return end
+    recordTestEvent("ssh_warning_off")
+    if TEST_MODE or SSH_WARNING_OFF == "" then return end
+    local handle = io.open(SSH_WARNING_OFF, "w")
+    if handle then
+        handle:write("O aviso de SSH com senha padrão foi desligado no KMP. Apague este arquivo para reativá-lo.\n")
+        handle:close()
+    end
+end
 
 local showUninstallPopup = false
 local gameToUninstall = nil
@@ -328,7 +403,8 @@ local function scanInstalledPorts()
         uninstallerScrollY = 0
         return
     end
-    local function scanDir(basePath, label)
+    local function scanDir(basePath, label, launcherPath)
+        launcherPath = launcherPath or basePath
         local seen = {}
         local manifests = io.popen('ls -1 "' .. basePath .. '/.kmp/manifests/"*.json 2>/dev/null')
         if manifests then
@@ -358,7 +434,7 @@ local function scanInstalledPorts()
             end
             manifests:close()
         end
-        local h = io.popen('ls -1 "' .. basePath .. '"/*.sh 2>/dev/null')
+        local h = io.popen('ls -1 "' .. launcherPath .. '"/*.sh 2>/dev/null')
         if h then
             for file in h:lines() do
                 local name = file:match("([^/]+)%.sh$")
@@ -379,8 +455,10 @@ local function scanInstalledPorts()
     if isWindows() then
         scanDir(".", "PC (Simulado)")
     else
-        scanDir("/roms/ports", "SD1")
-        scanDir("/roms2/ports", "SD2")
+        for index, base in ipairs(sdPaths) do
+            scanDir(base, sdLabels[index]:match("^(%S+)"), sdLaunchers[index])
+        end
+        if LEGACY_PORTS ~= "" then scanDir(LEGACY_PORTS, "Sistema") end
     end
     
     uninstallerSelectedIdx = 1
@@ -586,7 +664,13 @@ function love.load()
     fontIcon  = love.graphics.newFont(22)
     fontIconBig = love.graphics.newFont(34)
 
-    if not love.filesystem.getInfo("/roms/ports") and love.filesystem.getInfo("/roms2/ports") then
+    -- love.filesystem não enxerga caminhos absolutos fora do jogo; o shell responde.
+    local function isDirectory(path)
+        local ok = os.execute("test -d '" .. path:gsub("'", "'\\''") .. "'")
+        return ok == true or ok == 0
+    end
+    if not TEST_MODE and not isWindows() and sdPaths[2] and
+       not isDirectory(sdPaths[1]) and isDirectory(sdPaths[2]) then
         currentSd = 2
     end
 
@@ -615,7 +699,7 @@ local function throttleFrame()
     if not love.timer.sleep then return end
     local now = love.timer.getTime()
     local busy = appState == "splash" or download.active or syncing or heldInput or showRestartPopup or
-        firmwareWarning ~= nil or
+        firmwareWarning ~= nil or sshWarning ~= nil or
         now - lastInputAt < IDLE_AFTER or math.abs(scrollTarget - scrollY) > 0.5
     local wait = (busy and ACTIVE_FRAME or IDLE_FRAME) - (now - lastFrameAt)
     if wait > 0 then love.timer.sleep(wait) end
@@ -625,6 +709,7 @@ end
 function love.update(dt)
     throttleFrame()
     updateHeldInput(dt)
+    if appState ~= "splash" then pollSshCheck(love.timer.getTime()) end
     scrollY = scrollY + (scrollTarget - scrollY) * math.min(1, dt * 14)
     if diagnostic.active then
         local event = love.thread.getChannel("diagnostic_done"):pop()
@@ -827,9 +912,11 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         return
     end
     local basePorts = sdPaths[currentSd]
+    local launchers = sdLaunchers[currentSd] or basePorts
     -- A atualização do Client fica onde o KMP.sh a procura, não no cartão de destino
     -- dos ports; com cartões diferentes ela era preparada e nunca aplicada.
     if game.isClientUpdate and CLIENT_BASE ~= "" then basePorts = CLIENT_BASE end
+    if game.isClientUpdate then launchers = basePorts end
     local directory = basePorts .. "/.kmp/torrents/" .. game.id
     if game.isClientUpdate then
         directory = basePorts .. "/.kmp/client-downloads/" .. game.infoHash:lower()
@@ -848,7 +935,8 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         download.statusColor = {1.0, 0.3, 0.3}
         return
     end
-    if not os.execute("mkdir -p " .. shellQuote(directory)) then
+    if not os.execute("mkdir -p " .. shellQuote(directory)) or
+       (launchers ~= basePorts and not os.execute("mkdir -p " .. shellQuote(launchers))) then
         download.statusText = "Não foi possível preparar o cartão SD."
         download.statusColor = {1.0, 0.3, 0.3}
         return
@@ -866,7 +954,7 @@ local function startTorrentDownload(game, peerOnly, updateMode)
 
     local worker = love.thread.newThread([[
         local python, game, basePorts, directory, endpoint, secret, installer, selfUpdater,
-            peerOnly, updateMode = ...
+            peerOnly, updateMode, launchers = ...
         require("love.timer")
         local Json = require("json")
         local Rpc = require("aria2_rpc")
@@ -958,6 +1046,9 @@ local function startTorrentDownload(game, peerOnly, updateMode)
                 local installCommand = quote(python) .. " " .. quote(installer) .. " " .. operation .. " " ..
                     quote(directory .. "/" .. game.packageFile) .. " " ..
                     quote(basePorts) .. " " .. quote(itemFile)
+                if launchers and launchers ~= basePorts then
+                    installCommand = installCommand .. " --launchers " .. quote(launchers)
+                end
                 local command = installCommand ..
                     "; code=$?; printf '\n__KMP_EXIT__=%s\n' \"$code\""
                 local process = io.popen(command)
@@ -1011,7 +1102,8 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         end
     ]])
     worker:start(PYTHON, game, basePorts, directory, endpoint, secret, installer,
-        SELF_UPDATE_TOOL, peerOnly == true, updateMode == true)
+        SELF_UPDATE_TOOL, peerOnly == true, updateMode == true,
+        not game.isClientUpdate and launchers or nil)
 end
 
 function love.threaderror(thread, errorMessage)
@@ -1046,7 +1138,7 @@ function startDownload(game, peerOnly, updateMode)
 end
 
 local function handleToggleSD()
-    currentSd = (currentSd == 1) and 2 or 1
+    currentSd = currentSd % #sdPaths + 1
     checkLocalFiles()
 end
 
@@ -1240,7 +1332,7 @@ if TEST_MODE then
             appState = "main"
             showMenu, showSearch, showDetails = false, false, false
             showUninstallPopup, showRestartPopup, showClientUpdatePopup = false, false, false
-            firmwareWarning = nil
+            firmwareWarning, sshWarning = nil, nil
             menuSelected, powerMenuSelected, selectedIdx = 1, 1, 1
             storeTab, heldInput, axisDirection = 1, nil, {leftx = 0, lefty = 0}
             searchQuery, searchSelected = "", 1
@@ -1256,6 +1348,7 @@ if TEST_MODE then
             selectedIdx = 1
         end,
         setClientUpdate = function(item) clientUpdate = item end,
+        setSshStatus = function(status) applySshStatus(status) end,
         setInstalledPorts = function(items) testInstalledPorts = items end,
         events = function() return testEvents end,
         snapshot = function()
@@ -1266,6 +1359,7 @@ if TEST_MODE then
                 downloadStatus = download.statusText, diagnostic = diagnostic,
                 clientUpdate = clientUpdate, showClientUpdatePopup = showClientUpdatePopup,
                 firmwareWarning = firmwareWarning and firmwareWarning.game.id or nil,
+                sshWarning = sshWarning and table.concat(sshWarning.accounts, ",") or nil,
                 installedPorts = #installedPorts, storeTab = storeTab, visiblePorts = #catalog}
         end,
     }
@@ -1282,6 +1376,14 @@ end
 
 local function onKey(key)
     if appState == "splash" then return end
+
+    if sshWarning then
+        if key == "y" then dismissSshWarning(true)
+        elseif key == "return" or key == "escape" or key == "backspace" or key == "b" or key == "space" then
+            dismissSshWarning(false)
+        end
+        return
+    end
 
     if firmwareWarning then
         if key == "return" then answerFirmwareWarning(true)
@@ -1485,6 +1587,14 @@ end
 
 local function onGamepadButton(joystick, button)
     if appState == "splash" then return end
+
+    if sshWarning then
+        if button == "y" then dismissSshWarning(true)
+        elseif button == "a" or button == "b" or button == "back" or button == "start" then
+            dismissSshWarning(false)
+        end
+        return
+    end
 
     if firmwareWarning then
         if button == "a" then answerFirmwareWarning(true)
@@ -2405,7 +2515,8 @@ function love.draw()
                 love.graphics.setColor(1, 1, 1)
             else love.graphics.setColor(0.6, 0.65, 0.75) end
             love.graphics.setFont(fontItem)
-            love.graphics.printf("Mudar Destino: " .. sdLabels[currentSd], 170, opt1_y, 300, "center")
+            -- "SD2 (/mnt/sdcard)" do muOS não cabia depois de "Mudar Destino: ".
+            love.graphics.printf("Destino: " .. sdLabels[currentSd], 170, opt1_y, 300, "center")
 
             local opt2_y = 147
             if menuSelected == 2 then
@@ -2715,6 +2826,35 @@ function love.draw()
             love.graphics.setFont(fontSub)
             love.graphics.printf("A: aplicar agora e sair   B: aplicar ao sair depois",
                 105, 305, 430, "center")
+        end
+
+        if sshWarning then
+            local list = sshWarning.accounts
+            local plural = #list > 1
+            local accounts = plural and table.concat(list, ", ", 1, #list - 1) .. " e " .. list[#list] or list[1]
+            love.graphics.setColor(0, 0, 0, 0.85)
+            love.graphics.rectangle("fill", 0, 0, 640, 480)
+            love.graphics.setColor(0.08, 0.12, 0.18, 0.99)
+            love.graphics.rectangle("fill", 50, 85, 540, 310, 14, 14)
+            love.graphics.setColor(1.0, 0.38, 0.32)
+            love.graphics.setLineWidth(2)
+            love.graphics.rectangle("line", 50, 85, 540, 310, 14, 14)
+            love.graphics.setFont(fontTitle)
+            love.graphics.printf("SSH LIGADO COM SENHA PADRÃO", 70, 108, 500, "center")
+            love.graphics.setColor(0.86, 0.9, 0.96)
+            love.graphics.setFont(fontItem)
+            love.graphics.printf("O acesso remoto (SSH) deste console está ligado e " ..
+                (plural and "as contas " or "a conta ") .. accounts ..
+                (plural and " ainda usam" or " ainda usa") .. " a senha padrão do firmware. " ..
+                "Qualquer pessoa na mesma rede Wi-Fi pode entrar e alterar o sistema, o KMP e seus jogos.",
+                70, 150, 500, "center")
+            love.graphics.setColor(1.0, 0.82, 0.45)
+            love.graphics.printf("Desligue o SSH nas opções do firmware ou troque a senha.", 70, 262, 500, "center")
+            love.graphics.setColor(0.55, 0.68, 0.82)
+            love.graphics.setFont(fontSub)
+            love.graphics.printf("Passo a passo: " .. SSH_GUIDE, 70, 300, 500, "center")
+            love.graphics.setColor(0.86, 0.9, 0.96)
+            love.graphics.printf("A: entendi   Y: não avisar mais", 70, 350, 500, "center")
         end
     end
 

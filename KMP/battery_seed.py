@@ -28,6 +28,27 @@ def battery_percent(power_root: Path = Path("/sys/class/power_supply")) -> int |
     return min(values) if values else None
 
 
+def external_power(power_root: Path = Path("/sys/class/power_supply")) -> bool:
+    """Carregador ligado: uma fonte não-bateria online, ou a bateria dizendo que carrega.
+
+    Na tomada a semeadura não gasta a bateria, então ela continua mesmo abaixo do limite.
+    """
+    if not power_root.is_dir():
+        return False
+    for supply in power_root.iterdir():
+        try:
+            kind = (supply / "type").read_text().strip().lower()
+            if kind == "battery":
+                status = (supply / "status").read_text().strip().lower()
+                if status in ("charging", "full"):
+                    return True
+            elif (supply / "online").read_text().strip() == "1":
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 class AriaRpc:
     def __init__(self, endpoint: str, secret: str):
         self.endpoint = endpoint
@@ -67,7 +88,7 @@ def run(endpoint: str, secret: str, threshold: int, interval: int, state: Path) 
     while True:
         try:
             level = battery_percent()
-            allowed = level is None or level >= threshold
+            allowed = level is None or level >= threshold or external_power()
             if allowed:
                 for gid in list(paused):
                     try:

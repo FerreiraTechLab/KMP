@@ -209,5 +209,161 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.base / "example/data.txt").read_text(), "data")
 
 
+class SplitLayoutTests(unittest.TestCase):
+    """muOS: the .sh goes to <card>/ROMS/Ports and the data to <card>/ports."""
+
+    class PowerLoss(BaseException):
+        pass
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        card = Path(self.temp.name)
+        self.base = card / "ports"
+        self.launchers = card / "ROMS" / "Ports"
+        self.base.mkdir()
+        self.launchers.mkdir(parents=True)
+        self.package = card / "example.zip"
+        self.item = {
+            "id": "example", "version": "1", "infoHash": "a" * 40,
+            "packageFile": "example.zip", "sizeBytes": 1024,
+            "install": {"portId": "example", "paths": ["example.sh", "example/"]},
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_zip(self, script="echo old", data="old"):
+        with zipfile.ZipFile(self.package, "w") as archive:
+            archive.writestr("example.sh", "#!/bin/sh\n" + script + "\n")
+            archive.writestr("example/data.txt", data)
+
+    def new_item(self):
+        item = dict(self.item)
+        item["version"], item["infoHash"] = "2", "b" * 40
+        return item
+
+    def test_install_places_launcher_and_data_apart(self):
+        self.make_zip()
+        manifest = module.install(self.package, self.base, self.item, launchers=str(self.launchers))
+        self.assertTrue((self.launchers / "example.sh").is_file())
+        self.assertTrue((self.base / "example/data.txt").is_file())
+        self.assertFalse((self.base / "example.sh").exists())
+        self.assertFalse((self.launchers / "example").exists())
+        record = json.loads(manifest.read_text())
+        self.assertEqual(record["launcherDir"], str(self.launchers.resolve()))
+        self.assertEqual(record["launcherRoots"], ["example.sh"])
+
+        module.uninstall(self.base, "example")
+        self.assertFalse((self.launchers / "example.sh").exists())
+        self.assertFalse((self.base / "example").exists())
+        self.assertFalse(manifest.exists())
+
+    def test_same_directory_keeps_the_old_manifest_format(self):
+        self.make_zip()
+        manifest = module.install(self.package, self.base, self.item, launchers=str(self.base))
+        self.assertNotIn("launcherDir", json.loads(manifest.read_text()))
+        self.assertTrue((self.base / "example.sh").is_file())
+
+    def test_occupied_launcher_is_not_overwritten(self):
+        self.make_zip()
+        (self.launchers / "example.sh").write_text("manual port")
+        with self.assertRaisesRegex(ValueError, "destino já ocupado"):
+            module.install(self.package, self.base, self.item, launchers=str(self.launchers))
+        self.assertEqual((self.launchers / "example.sh").read_text(), "manual port")
+        self.assertFalse((self.base / "example").exists())
+
+    def test_missing_launcher_directory_is_rejected(self):
+        self.make_zip()
+        with self.assertRaisesRegex(ValueError, "pasta de launchers não existe"):
+            module.install(self.package, self.base, self.item, launchers=str(self.launchers / "nada"))
+
+    def test_update_keeps_the_layout_without_the_option(self):
+        self.make_zip()
+        module.install(self.package, self.base, self.item, launchers=str(self.launchers))
+        save = self.base / "example/conf/save.json"
+        save.parent.mkdir()
+        save.write_text("progress")
+        self.make_zip("echo new", "new")
+        manifest = module.update(self.package, self.base, self.new_item())
+        self.assertIn("echo new", (self.launchers / "example.sh").read_text())
+        self.assertFalse((self.base / "example.sh").exists())
+        self.assertEqual((self.base / "example/data.txt").read_text(), "new")
+        self.assertEqual(save.read_text(), "progress")
+        self.assertEqual(json.loads(manifest.read_text())["launcherRoots"], ["example.sh"])
+
+    def test_update_moves_a_single_directory_port_to_the_split_layout(self):
+        self.make_zip()
+        module.install(self.package, self.base, self.item)
+        self.make_zip("echo new", "new")
+        module.update(self.package, self.base, self.new_item(), launchers=str(self.launchers))
+        self.assertIn("echo new", (self.launchers / "example.sh").read_text())
+        self.assertFalse((self.base / "example.sh").exists())
+
+    def test_recovers_each_interrupted_install_step(self):
+        for point, expected in (("journaled", "rolled_back"), ("prepared", "rolled_back"),
+                                ("replaced:example.sh", "rolled_back"),
+                                ("moved:example.sh", "rolled_back"),
+                                ("moved:example", "rolled_back"), ("manifest", "committed")):
+            with self.subTest(point=point):
+                self.tearDown()
+                self.setUp()
+                self.make_zip()
+
+                def checkpoint(current):
+                    if current == point:
+                        raise self.PowerLoss()
+
+                with self.assertRaises(self.PowerLoss):
+                    module.install(self.package, self.base, self.item, checkpoint=checkpoint,
+                                   launchers=str(self.launchers))
+                self.assertEqual(module.recover(self.base), [("example", expected)])
+                installed = expected == "committed"
+                self.assertEqual((self.launchers / "example.sh").exists(), installed)
+                self.assertEqual((self.base / "example").exists(), installed)
+                self.assertFalse((self.base / "example.sh").exists())
+
+    def test_update_recovers_after_power_loss(self):
+        for move in (False, True):
+            for point in ("journaled", "prepared", "backed_up:example", "backed_up:example.sh",
+                          "replaced:example", "replaced:example.sh", "merged", "manifest"):
+                with self.subTest(move=move, point=point):
+                    self.tearDown()
+                    self.setUp()
+                    self.make_zip()
+                    # move=True: o port estava todo em ports/ (0.2.62) e passa ao layout do muOS.
+                    module.install(self.package, self.base, self.item,
+                                   launchers=None if move else str(self.launchers))
+                    old_script = (self.base if move else self.launchers) / "example.sh"
+                    self.make_zip("echo new", "new")
+
+                    def checkpoint(current):
+                        if current == point:
+                            raise self.PowerLoss()
+
+                    with self.assertRaises(self.PowerLoss):
+                        module.update(self.package, self.base, self.new_item(), checkpoint=checkpoint,
+                                      launchers=str(self.launchers))
+                    expected = "committed" if point == "manifest" else "rolled_back"
+                    self.assertEqual(module.recover(self.base), [("example", expected)])
+                    if expected == "committed":
+                        self.assertIn("echo new", (self.launchers / "example.sh").read_text())
+                        self.assertEqual(old_script.exists(), not move)
+                    else:
+                        self.assertIn("echo old", old_script.read_text())
+                        if move:
+                            self.assertFalse((self.launchers / "example.sh").exists())
+                    self.assertFalse(any(self.base.glob(".kmp-*")))
+
+    def test_command_line_option(self):
+        self.make_zip()
+        item_file = self.base.parent / "item.json"
+        item_file.write_text(json.dumps(self.item))
+        module.main(["install", str(self.package), str(self.base), str(item_file),
+                     "--launchers", str(self.launchers)])
+        self.assertTrue((self.launchers / "example.sh").is_file())
+        with self.assertRaisesRegex(ValueError, "precisa de uma pasta"):
+            module.main(["install", str(self.package), str(self.base), str(item_file), "--launchers"])
+
+
 if __name__ == "__main__":
     unittest.main()

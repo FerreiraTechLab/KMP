@@ -25,6 +25,8 @@ LOG_FILES = (
     ("battery-monitor.log", "conf/daemon/battery-monitor.log"),
     ("network-metrics.jsonl", "conf/network-metrics.jsonl"),
     ("catalog-sync.json", "conf/catalog/last-sync.json"),
+    # Só diz se o SSH está exposto e quais contas usam a senha padrão; nunca a senha.
+    ("ssh-check.json", "conf/security/ssh.json"),
 )
 SECRET_FILES = ("conf/daemon/rpc.secret", "conf/daemon/rpc.env")
 REDACTIONS = (

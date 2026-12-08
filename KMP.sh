@@ -101,8 +101,43 @@ else
   printf 'Python 3 não encontrado; catálogo e instalação indisponíveis.\n' >&2
 fi
 
+# Where ports are installed. KMP itself lives in /$directory/ports/KMP, so /$directory is the
+# card PortMaster uses on this firmware. muOS lists launchers from <card>/ROMS/Ports and keeps
+# the data in <card>/ports; the other firmwares keep both in <card>/ports.
+ports_card="/${directory#/}"
+muos_layout=0
+if [ "$KMP_FIRMWARE" = "muos" ] || [ -d /opt/muos ]; then muos_layout=1; fi
+case "$ports_card" in
+  /roms|/roms2) port_cards="/roms /roms2" ;;
+  /mnt/mmc|/mnt/sdcard) port_cards="/mnt/mmc /mnt/sdcard" ;;
+  *) port_cards="$ports_card" ;;
+esac
+target_index=0
+for card in $port_cards; do
+  if [ "$card" != "$ports_card" ] && [ "$muos_layout" = "1" ] && \
+     ! awk -v m="$card" '$2 == m {found=1} END {exit !found}' /proc/mounts; then
+    continue   # cartão 2 do muOS não inserido: não criar pastas no sistema
+  fi
+  target_index=$((target_index + 1))
+  launchers="$card/ports"
+  if [ "$muos_layout" = "1" ]; then
+    launchers="$card/ROMS/Ports"
+    mkdir -p "$card/ports" "$launchers" 2>/dev/null || true
+  fi
+  case "$card" in /roms2|/mnt/sdcard) label="SD2 ($card)" ;; *) label="SD1 ($card)" ;; esac
+  export "KMP_PORTS_$target_index=$card/ports"
+  export "KMP_LAUNCHERS_$target_index=$launchers"
+  export "KMP_PORTS_LABEL_$target_index=$label"
+done
+# O 0.2.62 instalava em /roms/ports também no muOS; esses ports continuam na lista para
+# poderem ser desinstalados.
+if [ "$muos_layout" = "1" ] && [ -d /roms/ports/.kmp/manifests ]; then
+  export KMP_LEGACY_PORTS=/roms/ports
+fi
+
 # Finish or roll back installations interrupted by a previous power loss.
-for recovery_root in /roms/ports /roms2/ports; do
+for recovery_root in $(printf '%s\n' "${KMP_PORTS_1:-}" "${KMP_PORTS_2:-}" \
+                       "${KMP_LEGACY_PORTS:-}" /roms/ports /roms2/ports | awk 'NF && !seen[$0]++'); do
   if [ -n "$KMP_PYTHON" ] && [ -d "$recovery_root" ]; then
     recovery_result=$("$KMP_PYTHON" "$KMP_INSTALLER" recover "$recovery_root") || {
       printf 'Falha ao recuperar instalações em %s\n' "$recovery_root" >&2
@@ -205,6 +240,24 @@ if [ "$community_enabled" = "1" ] && [ -n "$KMP_PYTHON" ] &&
     --rpc "$KMP_ARIA2_RPC" --secret "$KMP_ARIA2_SECRET" \
     --limit-mb "$community_limit" >> "$CONFDIR/daemon/community.log" 2>&1 || true
 fi
+# Warn when the console exposes SSH with the firmware's default password. The check runs in
+# the background (yescrypt is slow on these CPUs) and the interface picks the result up when
+# it appears. ArkOS and dArkOS run ports as `ark`, who cannot read /etc/shadow; their
+# passwordless sudo lets the check read it without asking for anything.
+export KMP_SSH_STATUS="$CONFDIR/security/ssh.json"
+rm -f "$KMP_SSH_STATUS"
+if [ -n "$KMP_PYTHON" ] && mkdir -p "$CONFDIR/security"; then
+  ssh_check_sudo=""
+  if [ "$(id -u)" != "0" ] && [ ! -r /etc/shadow ] && sudo -n true 2>/dev/null; then
+    ssh_check_sudo="sudo -n"
+  fi
+  (
+    $ssh_check_sudo "$KMP_PYTHON" "$GAMEDIR/ssh_check.py" \
+      --cache "$CONFDIR/security/ssh-cache.json" > "$KMP_SSH_STATUS.tmp" 2>/dev/null &&
+      mv -f "$KMP_SSH_STATUS.tmp" "$KMP_SSH_STATUS"
+  ) &
+fi
+
 export KMP_COMMUNITY_CONTROL="$GAMEDIR/community_control.py"
 export KMP_COMMUNITY_SETTINGS="$CONFDIR/daemon/settings.conf"
 export KMP_COMMUNITY_DIRECTORY="$CONFDIR/community/packages"

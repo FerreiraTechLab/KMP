@@ -71,6 +71,58 @@ def merge_preserved(source, destination):
         pass
 
 
+def launcher_directory(base, value):
+    """Directory for the launcher scripts of a port; None keeps them next to the data.
+
+    muOS lists ports from <card>/ROMS/Ports but runs them from <card>/ports, so the .sh
+    files go to one directory and the data to another. Every other CFW uses one directory.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
+        raise ValueError("pasta de launchers inválida")
+    path = Path(value).resolve()
+    if not path.is_dir():
+        raise ValueError("pasta de launchers não existe: " + value)
+    if path == base:
+        return None
+    if os.stat(path).st_dev != os.stat(base).st_dev:
+        # os.replace só é atômico dentro de um mesmo sistema de arquivos.
+        raise ValueError("launchers e dados precisam estar no mesmo cartão")
+    return path
+
+
+def placement(base, record):
+    """Return root -> absolute path for a manifest record (old records have no launcher fields)."""
+    launcher_dir = record.get("launcherDir") if isinstance(record, dict) else None
+    launcher_roots = record.get("launcherRoots", []) if isinstance(record, dict) else []
+    if launcher_dir is None:
+        return lambda root: base / root
+    if not isinstance(launcher_dir, str) or not launcher_dir.startswith("/") or \
+            not isinstance(launcher_roots, list) or any(
+                not isinstance(root, str) or "/" in root or not root.endswith(".sh")
+                for root in launcher_roots):
+        raise ValueError("manifesto com pasta de launchers inválida")
+    directory = Path(launcher_dir)
+    roots = set(launcher_roots)
+    return lambda root: (directory if root in roots else base) / root
+
+
+def launcher_fields(roots, directory_roots, launchers):
+    if launchers is None:
+        return {}
+    launcher_roots = sorted(root for root in roots
+                            if root.endswith(".sh") and root not in directory_roots)
+    if not launcher_roots:
+        return {}
+    return {"launcherDir": str(launchers), "launcherRoots": launcher_roots}
+
+
+def fsync_parents(paths):
+    for parent in sorted({path.parent for path in paths}):
+        fsync_directory(parent)
+
+
 def validate_transaction(base, transaction):
     if not isinstance(transaction, dict) or transaction.get("schemaVersion") != 1:
         raise ValueError("journal de instalação inválido")
@@ -131,44 +183,53 @@ def recover_transaction(base, journal):
             current_record = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("manifesto de atualização inválido") from exc
-        committed = current_record == record and all((base / root).exists() for root in new_roots)
+        old_place = placement(base, old_record)
+        new_place = placement(base, record)
+        committed = current_record == record and all(new_place(root).exists() for root in new_roots)
         if not committed and current_record != old_record:
             raise ValueError("manifesto diverge de atualização interrompida")
         if not committed:
             old_roots = set(old_record.get("roots", []))
+            touched = [base / ".kmp"]
             for root in roots:
                 saved = backup / root
-                target = base / root
+                # Uma raiz que já saiu do stage foi instalada; se a versão nova a pôs em outro
+                # lugar (ou ela é nova), a cópia nova precisa sair antes de restaurar a antiga.
+                moved_in = root in new_roots and not (stage / root).exists()
+                if moved_in and (root not in old_roots or new_place(root) != old_place(root)):
+                    remove_path(new_place(root))
+                    touched.append(new_place(root))
                 if saved.exists() or saved.is_symlink():
+                    target = old_place(root)
                     remove_path(target)
                     os.replace(saved, target)
-                elif root not in old_roots and root in new_roots and not (stage / root).exists():
-                    remove_path(target)
-            fsync_directory(base)
+                    touched.append(target)
+            fsync_parents(touched)
         remove_path(stage)
         remove_path(backup)
         journal.unlink()
         fsync_directory(journal.parent)
         return "committed" if committed else "rolled_back"
     port_id, roots, stage, record = validate_transaction(base, transaction)
+    place = placement(base, record)
     manifest_dir = base / ".kmp" / "manifests"
     manifest = manifest_dir / (port_id + ".json")
     committed = False
     if manifest.is_file():
         try:
             committed = json.loads(manifest.read_text(encoding="utf-8")) == record and all(
-                (base / root).exists() for root in roots)
+                place(root).exists() for root in roots)
         except (OSError, json.JSONDecodeError):
             committed = False
         if not committed:
             raise ValueError("manifesto diverge de instalação interrompida")
     if not committed:
         for root in roots:
-            remove_path(base / root)
+            remove_path(place(root))
         temporary_manifest = manifest.with_suffix(".json.tmp")
         if temporary_manifest.exists() or temporary_manifest.is_symlink():
             remove_path(temporary_manifest)
-        fsync_directory(base)
+        fsync_parents([base / ".kmp"] + [place(root) for root in roots])
     remove_path(stage)
     journal.unlink()
     fsync_directory(journal.parent)
@@ -176,8 +237,12 @@ def recover_transaction(base, journal):
 
 
 def copy_user_files(backup, destination, package_files):
-    """Copy files not owned by the old package into the replacement tree."""
+    """Copy files not owned by the old package into the replacement tree.
+
+    destination is a directory or a function root -> directory of that root.
+    """
     owned = set(package_files)
+    place = destination if callable(destination) else (lambda root: Path(destination) / root)
     for source in sorted(backup.rglob("*")):
         relative = source.relative_to(backup).as_posix()
         if source.is_symlink():
@@ -186,7 +251,8 @@ def copy_user_files(backup, destination, package_files):
             continue
         if relative in owned:
             continue
-        target = destination / relative
+        root, _, rest = relative.partition("/")
+        target = place(root) / rest if rest else place(root)
         if not target.exists() and not target.is_symlink():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
@@ -258,10 +324,11 @@ def validate_zip(archive, item):
     return files, total, modes
 
 
-def install(zip_path, base_path, item, checkpoint=None):
+def install(zip_path, base_path, item, checkpoint=None, launchers=None):
     base = Path(base_path).resolve()
     if not base.is_dir():
         raise ValueError("diretório de ports não existe")
+    launchers = launcher_directory(base, launchers)
     if zip_path.is_symlink() or not zip_path.is_file() or zip_path.name != item["packageFile"]:
         raise ValueError("pacote baixado ausente ou com nome inesperado")
     expected_digest = item.get("packageSha256")
@@ -300,9 +367,11 @@ def install(zip_path, base_path, item, checkpoint=None):
         preserved_dir = kmp_dir / "preserved" / port_id
         if preserved_dir.is_symlink():
             raise ValueError("diretório de saves preservados inválido")
+        layout = launcher_fields(roots, directory_roots, launchers)
+        place = placement(base, layout)
         for root in roots:
-            target = base / root
-            if target.exists():
+            target = place(root)
+            if target.exists() or target.is_symlink():
                 if root not in directory_roots or not target.is_dir() or target.is_symlink():
                     raise ValueError("destino já ocupado: " + root)
                 preserved_target = preserved_dir / root
@@ -322,6 +391,7 @@ def install(zip_path, base_path, item, checkpoint=None):
             "catalogSequence": item.get("catalogSequence", 0),
             "packageFile": item["packageFile"], "files": files, "roots": roots,
         }
+        record.update(layout)
         journal = transaction_dir / (port_id + ".json")
         transaction = {"schemaVersion": 1, "state": "preparing", "portId": port_id,
                        "stage": stage.name, "roots": roots, "moved": [], "record": record}
@@ -337,8 +407,8 @@ def install(zip_path, base_path, item, checkpoint=None):
             if checkpoint: checkpoint("prepared")
             transaction["state"] = "moving"
             for root in roots:
-                os.replace(stage / root, base / root)
-                fsync_directory(base)
+                os.replace(stage / root, place(root))
+                fsync_directory(place(root).parent)
                 if checkpoint: checkpoint("replaced:" + root)
                 transaction["moved"].append(root)
                 durable_json(journal, transaction)
@@ -365,7 +435,7 @@ def install(zip_path, base_path, item, checkpoint=None):
     return manifest
 
 
-def update(zip_path, base_path, item, checkpoint=None):
+def update(zip_path, base_path, item, checkpoint=None, launchers=None):
     base = Path(base_path).resolve()
     if not base.is_dir():
         raise ValueError("diretório de ports não existe")
@@ -400,6 +470,11 @@ def update(zip_path, base_path, item, checkpoint=None):
     if not isinstance(old_files, list) or not isinstance(old_roots, list) or any(
             not safe_relative(name) for name in old_files + old_roots):
         raise ValueError("manifesto instalado inválido")
+    old_place = placement(base, old_record)
+    # Sem --launchers, a atualização mantém o lugar em que o port já estava.
+    if launchers is None:
+        launchers = old_record.get("launcherDir")
+    launchers = launcher_directory(base, launchers)
     with zipfile.ZipFile(zip_path) as archive:
         files, unpacked_bytes, modes = validate_zip(archive, item)
         bad_member = archive.testzip()
@@ -411,6 +486,14 @@ def update(zip_path, base_path, item, checkpoint=None):
         roots = sorted(set(old_roots) | set(new_roots))
         if any("/" in root for root in roots):
             raise ValueError("raiz inválida no manifesto")
+        directory_roots = {path.rstrip("/").split("/")[0]
+                           for path in item["install"]["paths"] if path.endswith("/")}
+        layout = launcher_fields(new_roots, directory_roots, launchers)
+        new_place = placement(base, layout)
+        for root in new_roots:
+            target = new_place(root)
+            if root not in old_roots and (target.exists() or target.is_symlink()):
+                raise ValueError("destino já ocupado: " + root)
         stage = Path(tempfile.mkdtemp(prefix=".kmp-stage-", dir=base))
         backup = Path(tempfile.mkdtemp(prefix=".kmp-backup-", dir=base))
         transaction_dir.mkdir(parents=True, exist_ok=True)
@@ -422,6 +505,7 @@ def update(zip_path, base_path, item, checkpoint=None):
             "catalogSequence": item.get("catalogSequence", 0),
             "packageFile": item["packageFile"], "files": files, "roots": new_roots,
         }
+        record.update(layout)
         journal = transaction_dir / (port_id + ".json")
         transaction = {
             "schemaVersion": 2, "state": "preparing", "portId": port_id,
@@ -439,21 +523,21 @@ def update(zip_path, base_path, item, checkpoint=None):
             durable_json(journal, transaction)
             if checkpoint: checkpoint("prepared")
             for root in roots:
-                target = base / root
+                target = old_place(root) if root in old_roots else new_place(root)
                 if target.exists() or target.is_symlink():
                     os.replace(target, backup / root)
-                    fsync_directory(base)
+                    fsync_directory(target.parent)
                     fsync_directory(backup)
                 if checkpoint: checkpoint("backed_up:" + root)
             transaction["state"] = "replacing"
             durable_json(journal, transaction)
             for root in new_roots:
-                os.replace(stage / root, base / root)
-                fsync_directory(base)
+                os.replace(stage / root, new_place(root))
+                fsync_directory(new_place(root).parent)
                 if checkpoint: checkpoint("replaced:" + root)
-            copy_user_files(backup, base, old_files)
+            copy_user_files(backup, new_place, old_files)
             for root in new_roots:
-                installed_root = base / root
+                installed_root = new_place(root)
                 if installed_root.is_dir():
                     fsync_tree(installed_root)
                 else:
@@ -499,12 +583,13 @@ def uninstall(base_path, port_id):
     if not isinstance(item_id, str) or not item_id or not all(
             c.islower() or c.isdigit() or c in "_-" for c in item_id):
         raise ValueError("identificador do item inválido no manifesto")
+    place = placement(base, record)
     # Complete removal is intentional: package files, saves, settings and any
     # user-created content below a declared port root are all deleted.
     for root in roots:
         if "/" in root:
             raise ValueError("raiz inválida no manifesto")
-        path = base / root
+        path = place(root)
         if path.exists() or path.is_symlink():
             remove_path(path)
     preserved_dir = base / ".kmp" / "preserved" / port_id
@@ -529,20 +614,29 @@ def uninstall(base_path, port_id):
     fsync_directory(base)
 
 
-def main():
-    if len(sys.argv) == 5 and sys.argv[1] == "install":
-        item = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
-        print(install(Path(sys.argv[2]), Path(sys.argv[3]), item))
-    elif len(sys.argv) == 5 and sys.argv[1] == "update":
-        item = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
-        print(update(Path(sys.argv[2]), Path(sys.argv[3]), item))
-    elif len(sys.argv) == 4 and sys.argv[1] == "uninstall":
-        uninstall(Path(sys.argv[2]), sys.argv[3])
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    launchers = None
+    if "--launchers" in arguments:
+        index = arguments.index("--launchers")
+        if index + 1 >= len(arguments):
+            raise ValueError("--launchers precisa de uma pasta")
+        launchers = arguments[index + 1]
+        del arguments[index:index + 2]
+    if len(arguments) == 4 and arguments[0] == "install":
+        item = json.loads(Path(arguments[3]).read_text(encoding="utf-8"))
+        print(install(Path(arguments[1]), Path(arguments[2]), item, launchers=launchers))
+    elif len(arguments) == 4 and arguments[0] == "update":
+        item = json.loads(Path(arguments[3]).read_text(encoding="utf-8"))
+        print(update(Path(arguments[1]), Path(arguments[2]), item, launchers=launchers))
+    elif len(arguments) == 3 and arguments[0] == "uninstall":
+        uninstall(Path(arguments[1]), arguments[2])
         print("Removido")
-    elif len(sys.argv) == 3 and sys.argv[1] == "recover":
-        print(json.dumps(recover(Path(sys.argv[2]))))
+    elif len(arguments) == 2 and arguments[0] == "recover":
+        print(json.dumps(recover(Path(arguments[1]))))
     else:
-        raise ValueError("uso: install.py {install|update} ZIP PORTS ITEM.json | uninstall PORTS ID | recover BASE")
+        raise ValueError("uso: install.py {install|update} ZIP PORTS ITEM.json [--launchers DIR]"
+                         " | uninstall PORTS ID | recover BASE")
 
 
 if __name__ == "__main__":

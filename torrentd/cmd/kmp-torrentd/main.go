@@ -30,7 +30,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const version = "0.2.9"
+const version = "0.2.10"
 
 type rpcRequest struct {
 	JSONRPC string            `json:"jsonrpc"`
@@ -86,6 +86,7 @@ type daemon struct {
 	shutdown context.CancelFunc
 	lpd      atomic.Pointer[localDiscovery]
 	totals   *peerTotals
+	noIPv6   bool
 }
 
 func main() {
@@ -146,14 +147,24 @@ func main() {
 	}
 	totals := newPeerTotals()
 	cfg.Callbacks.PeerConnClosed = totals.connClosed
+	if !ipv6Available() {
+		cfg.DisableIPv6 = true
+		log.Printf("IPv6 indisponível neste sistema; usando só IPv4")
+	}
 	client, err := torrent.NewClient(cfg)
+	if err != nil && !cfg.DisableIPv6 && isAddressFamilyError(err) {
+		log.Printf("IPv6 recusado ao abrir as portas (%v); tentando só IPv4", err)
+		cfg.DisableIPv6 = true
+		client, err = torrent.NewClient(cfg)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer client.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &daemon{client: client, secret: secret, stateDir: stateDir, baseDir: dataDir,
-		items: map[string]*transfer{}, byHash: map[string]string{}, shutdown: cancel, totals: totals}
+		items: map[string]*transfer{}, byHash: map[string]string{}, shutdown: cancel, totals: totals,
+		noIPv6: cfg.DisableIPv6}
 	if err := d.restore(); err != nil {
 		log.Printf("restauração parcial: %v", err)
 	}
@@ -289,7 +300,11 @@ func (d *daemon) call(method string, p []json.RawMessage) (any, error) {
 	case "aria2.getGlobalStat":
 		return d.globalStat(), nil
 	case "aria2.getVersion":
-		return map[string]any{"version": "kmp-torrentd " + version, "enabledFeatures": []string{"BitTorrent", "DHT", "IPv6", "PEX", "uTP", "BEP55", "LPD", "AddPeers", "PeerTotals"}}, nil
+		features := []string{"BitTorrent", "DHT", "IPv6", "PEX", "uTP", "BEP55", "LPD", "AddPeers", "PeerTotals"}
+		if d.noIPv6 {
+			features = append(features[:2], features[3:]...)
+		}
+		return map[string]any{"version": "kmp-torrentd " + version, "enabledFeatures": features}, nil
 	case "kmp.getNetworkStats":
 		return d.networkStats(), nil
 	case "kmp.getPeerTotals":
