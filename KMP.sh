@@ -53,6 +53,24 @@ cd "$GAMEDIR"
 KMP_VERSION="$(cat "$GAMEDIR/version.txt" 2>/dev/null || printf 'desconhecida')"
 printf 'KDownloader PM v%s\n' "$KMP_VERSION"
 
+# The interface runs on the LÖVE 11.5 runtime that ships inside PortMaster.
+# Older PortMaster installs (common on AmberELEC) lack it; without this check
+# the screen just goes black and the port closes. Stop early, before starting
+# the daemon, and say what to do on screen and in log.txt.
+love_runtime="$controlfolder/runtimes/love_11.5/love.txt"
+if [ ! -f "$love_runtime" ]; then
+  love_missing_message="O KMP precisa do LÖVE 11.5, que vem com o PortMaster atual, e ele não foi encontrado em $controlfolder/runtimes. Abra o PortMaster e aceite a atualização, ou instale a versão nova de portmaster.games, e abra o KMP de novo."
+  printf '%s\n' "$love_missing_message" >&2
+  if type pm_show_error >/dev/null 2>&1; then
+    pm_show_error "$love_missing_message"
+  elif type pm_message >/dev/null 2>&1; then
+    pm_message "$love_missing_message"
+    sleep 10
+  fi
+  type pm_finish >/dev/null 2>&1 && pm_finish
+  exit 1
+fi
+
 # Set the XDG environment variables for config & savefiles
 export XDG_DATA_HOME="$CONFDIR"
 
@@ -201,7 +219,7 @@ else
   export KMP_ARIA2=""
 fi
 
-source $controlfolder/runtimes/"love_11.5"/love.txt
+source "$love_runtime"
 
 # The DarkOS image does not run a PipeWire user session. Set this after loading
 # the runtime in case love.txt changes the audio environment.
