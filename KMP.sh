@@ -53,22 +53,35 @@ cd "$GAMEDIR"
 KMP_VERSION="$(cat "$GAMEDIR/version.txt" 2>/dev/null || printf 'desconhecida')"
 printf 'KDownloader PM v%s\n' "$KMP_VERSION"
 
-# The interface runs on the LÖVE 11.5 runtime that ships inside PortMaster.
-# Older PortMaster installs (common on AmberELEC) lack it; without this check
-# the screen just goes black and the port closes. Stop early, before starting
-# the daemon, and say what to do on screen and in log.txt.
-love_runtime="$controlfolder/runtimes/love_11.5/love.txt"
-if [ ! -f "$love_runtime" ]; then
-  love_missing_message="O KMP precisa do LÖVE 11.5, que vem com o PortMaster atual, e ele não foi encontrado em $controlfolder/runtimes. Abra o PortMaster e aceite a atualização, ou instale a versão nova de portmaster.games, e abra o KMP de novo."
-  printf '%s\n' "$love_missing_message" >&2
+# Show a fatal problem on screen as well as in log.txt. Firmware frontends
+# throw the port's output away, so without this the user only sees a black
+# screen and the return to the menu. pm_show_error waits for a button press;
+# older PortMaster versions only have pm_message.
+kmp_show_error() {
+  printf '%s\n' "$1" >&2
   if type pm_show_error >/dev/null 2>&1; then
-    pm_show_error "$love_missing_message"
+    pm_show_error "$1"
   elif type pm_message >/dev/null 2>&1; then
-    pm_message "$love_missing_message"
+    pm_message "$1"
     sleep 10
   fi
+}
+
+kmp_fail() {
+  kmp_show_error "$1"
   type pm_finish >/dev/null 2>&1 && pm_finish
   exit 1
+}
+
+# The interface runs on the LÖVE 11.5 runtime that ships inside PortMaster.
+# Older PortMaster installs (common on AmberELEC) lack it. Stop early, before
+# starting the daemon.
+love_runtime="$controlfolder/runtimes/love_11.5/love.txt"
+if [ ! -f "$love_runtime" ]; then
+  kmp_fail "O KMP precisa do LÖVE 11.5, que vem com o PortMaster atual, e ele não foi encontrado em $controlfolder/runtimes. Abra o PortMaster e aceite a atualização, ou instale a versão nova de portmaster.games, e abra o KMP de novo."
+fi
+if [ ! -f "$GAMEDIR/game.love" ]; then
+  kmp_fail "A interface do KMP (game.love) não foi encontrada em $GAMEDIR. Copie de novo a pasta KMP/ do ZIP para o lugar indicado em kpm-ferreiratechlab.web.app/docs/client/installation e abra o KMP de novo."
 fi
 
 # Set the XDG environment variables for config & savefiles
@@ -282,8 +295,41 @@ export KMP_COMMUNITY_DIRECTORY="$CONFDIR/community/packages"
 
 # Run the love runtime
 $GPTOKEYB "$LOVE_GPTK" &
+gptokeyb_pid=$!
 pm_platform_helper "$LOVE_BINARY"
+love_started=$SECONDS
+love_log_start=$(wc -l < "$GAMEDIR/log.txt" 2>/dev/null || printf '0')
 $LOVE_RUN "$GAMEDIR/game.love"
+love_status=$?
+love_seconds=$((SECONDS - love_started))
+printf 'Interface terminou com código %s depois de %s s.\n' "$love_status" "$love_seconds"
+
+# A crash, a missing library or a GPU/window error ends LÖVE with an error
+# code, or right after it starts. Show the reason instead of a black screen.
+# Quitting from the KMP menu returns 0; the firmware's exit shortcut kills
+# LÖVE with SIGKILL, SIGTERM or SIGINT (137, 143, 130), which is not an error.
+love_failed=0
+case "$love_status" in
+  0) [ "$love_seconds" -lt 3 ] && love_failed=1 ;;
+  130|137|143) ;;
+  *) [ "$love_status" -le 128 ] && love_failed=1 ;;
+esac
+case "$love_status" in
+  132|134|135|136|139) love_failed=1 ;;  # SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+esac
+if [ "$love_failed" -eq 1 ]; then
+  kill "$gptokeyb_pid" 2>/dev/null
+  sleep 1
+  # Only what LÖVE printed after it started, without the gptokeyb chatter.
+  love_log_tail=$(tail -n +"$((love_log_start + 1))" "$GAMEDIR/log.txt" 2>/dev/null |
+    grep -v -e '^[[:space:]]*$' -e '^\[GPTK\]' -e '^Interface terminou com código' |
+    tail -n 8 | cut -c1-110)
+  [ -n "$love_log_tail" ] || love_log_tail="(a interface não deixou mensagem de erro)"
+  kmp_show_error "A interface do KMP fechou com erro (código $love_status, depois de $love_seconds s). Mensagens da interface:
+$love_log_tail
+
+Mande o arquivo $GAMEDIR/log.txt no relato do problema."
+fi
 
 if [ -f "$SCRIPT_DIR/.kmp/client-update/pending.json" ] && [ -f "$CLIENT_UPDATER" ]; then
   printf 'Aplicando atualização verificada do KMP Client...\n'
