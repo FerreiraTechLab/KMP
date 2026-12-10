@@ -87,6 +87,8 @@ fi
 # Set the XDG environment variables for config & savefiles
 export XDG_DATA_HOME="$CONFDIR"
 
+# libs.aarch64 also carries libtheoradec.so.1 for the LÖVE runtime: firmwares with
+# libtheora 1.2, such as AmberELEC since 2026-09, only ship libtheoradec.so.2.
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export KMP_INSTALLER="$GAMEDIR/install.py"
@@ -323,7 +325,7 @@ if [ "$love_failed" -eq 1 ]; then
   # Only what LÖVE printed after it started, without the gptokeyb chatter.
   love_log_tail=$(tail -n +"$((love_log_start + 1))" "$GAMEDIR/log.txt" 2>/dev/null |
     grep -v -e '^[[:space:]]*$' -e '^\[GPTK\]' -e '^Interface terminou com código' |
-    tail -n 8 | cut -c1-110)
+    tail -n 8 | cut -c1-220)
   [ -n "$love_log_tail" ] || love_log_tail="(a interface não deixou mensagem de erro)"
   kmp_show_error "A interface do KMP fechou com erro (código $love_status, depois de $love_seconds s). Mensagens da interface:
 $love_log_tail

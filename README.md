@@ -221,4 +221,6 @@ Third-party components keep their own licenses:
   [anacrolix/torrent](https://github.com/anacrolix/torrent) under the Mozilla
   Public License 2.0 (its `LICENSE` file; changes listed in `KMP-PATCH.md`);
 - the bundled `aria2c` fallback is licensed under the GNU GPL v2 or later and
-  LÖVE under the zlib license; their texts are in `KMP/licenses/`.
+  LÖVE under the zlib license; their texts are in `KMP/licenses/`;
+- `KMP/libs.aarch64/libtheoradec.so.1` is libtheora 1.1.1 under the BSD license,
+  built by `tools/build-libtheoradec.sh` (text in `KMP/licenses/`).

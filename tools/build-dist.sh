@@ -32,6 +32,14 @@ if [ "$actual_aria2" != "$expected_aria2" ]; then
     exit 1
 fi
 
+# LÖVE 11.5 needs libtheoradec.so.1, which newer AmberELEC builds no longer ship.
+expected_theora=6175a9dc8071e485be400d9c92f59161491a884955221695ce510edcc6e49888
+bundled_theora="$repo_dir/KMP/libs.aarch64/libtheoradec.so.1"
+if [ "$(sha256sum "$bundled_theora" | awk '{print $1}')" != "$expected_theora" ]; then
+    printf 'libtheoradec.so.1 ausente ou diferente. Execute: tools/build-libtheoradec.sh\n' >&2
+    exit 1
+fi
+
 mkdir -p "$repo_dir/dists"
 printf 'return "%s"\n' "$version" > "$repo_dir/KMP/game/version.lua"
 printf '%s\n' "$version" > "$repo_dir/KMP/version.txt"
