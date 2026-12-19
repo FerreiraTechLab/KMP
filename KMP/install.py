@@ -324,6 +324,19 @@ def validate_zip(archive, item):
     return files, total, modes
 
 
+def megabytes(value):
+    return (value + 1024 * 1024 - 1) // (1024 * 1024)
+
+
+def require_space(base, unpacked_bytes, action):
+    """Confere o espaço com o tamanho real do ZIP extraído, mais uma folga."""
+    need = unpacked_bytes + 64 * 1024 * 1024
+    free = shutil.disk_usage(base).free
+    if free < need:
+        raise ValueError("sem espaço no cartão para %s: precisa de %d MB, livre %d MB"
+                         % (action, megabytes(need), megabytes(free)))
+
+
 def install(zip_path, base_path, item, checkpoint=None, launchers=None):
     base = Path(base_path).resolve()
     if not base.is_dir():
@@ -359,8 +372,7 @@ def install(zip_path, base_path, item, checkpoint=None, launchers=None):
         bad_member = archive.testzip()
         if bad_member:
             raise ValueError("CRC inválido no ZIP: " + bad_member)
-        if shutil.disk_usage(base).free < unpacked_bytes + 64 * 1024 * 1024:
-            raise ValueError("espaço insuficiente para extrair o ZIP")
+        require_space(base, unpacked_bytes, "extrair o port")
         roots = sorted({path.split("/")[0] for path in item["install"]["paths"]})
         directory_roots = {path.rstrip("/").split("/")[0]
                            for path in item["install"]["paths"] if path.endswith("/")}
@@ -480,8 +492,7 @@ def update(zip_path, base_path, item, checkpoint=None, launchers=None):
         bad_member = archive.testzip()
         if bad_member:
             raise ValueError("CRC inválido no ZIP: " + bad_member)
-        if shutil.disk_usage(base).free < unpacked_bytes + 64 * 1024 * 1024:
-            raise ValueError("espaço insuficiente para atualizar o ZIP")
+        require_space(base, unpacked_bytes, "atualizar o port")
         new_roots = sorted({path.split("/")[0] for path in item["install"]["paths"]})
         roots = sorted(set(old_roots) | set(new_roots))
         if any("/" in root for root in roots):

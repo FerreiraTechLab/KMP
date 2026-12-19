@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 
@@ -48,6 +49,18 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.base / "example").exists())
         self.assertFalse((self.base / ".kmp/preserved/example").exists())
         self.assertFalse(manifest.exists())
+
+    def test_rejects_install_without_space_and_says_how_much(self):
+        self.make_zip({"example.sh": "#!/bin/sh\n", "example/data.txt": "x" * 4096})
+        usage = module.shutil.disk_usage(self.base)
+        full = type(usage)(usage.total, usage.total, 10 * 1024 * 1024)
+        with unittest.mock.patch.object(module.shutil, "disk_usage", return_value=full):
+            with self.assertRaises(ValueError) as error:
+                module.install(self.package, self.base, self.item)
+        self.assertEqual(str(error.exception),
+                         "sem espaço no cartão para extrair o port: precisa de 65 MB, livre 10 MB")
+        self.assertFalse((self.base / "example.sh").exists())
+        self.assertFalse((self.base / ".kmp" / "manifests" / "example.json").exists())
 
     def test_reject_escape_without_writing(self):
         self.make_zip({"example.sh": "x", "example/file": "x", "../escape": "x"})

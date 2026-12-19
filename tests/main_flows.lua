@@ -71,6 +71,29 @@ love.gamepadpressed(nil, "b")
 assert(channel("torrent_cancel"):pop() == true)
 assert(api.snapshot().downloadStatus == "Interrompendo download...")
 
+-- Sem espaço no destino, o download nem começa e a tela diz quanto falta.
+api.reset()
+api.setCatalog({game({sizeBytes = 100 * 1048576, size = "100.0 MB"})})
+api.setFreeBytes(200 * 1048576)
+love.gamepadpressed(nil, "a")
+love.gamepadpressed(nil, "a")
+assert(event("no_space") and not event("install") and not api.snapshot().downloadActive)
+assert(api.snapshot().downloadStatus == "Sem espaço em SD1: precisa de 364 MB, livre 200 MB.",
+    api.snapshot().downloadStatus)
+api.reset()
+api.setCatalog({game({sizeBytes = 100 * 1048576, size = "100.0 MB"})})
+api.setFreeBytes(364 * 1048576)
+love.gamepadpressed(nil, "a")
+love.gamepadpressed(nil, "a")
+assert(event("install") and api.snapshot().downloadActive, "exatamente o necessário basta")
+api.reset()
+api.setCatalog({game()})
+api.setFreeBytes(false)
+love.gamepadpressed(nil, "a")
+love.gamepadpressed(nil, "a")
+assert(not event("install") and
+    api.snapshot().downloadStatus == "Não foi possível ler o espaço livre em SD1.")
+
 -- Port que o autor não listou para este firmware: avisa antes de baixar; B cancela, A prossegue.
 api.reset()
 api.setCatalog({game({firmwareUnverified = true, testedFirmwares = {"darkos", "rocknix"}})})

@@ -4,6 +4,7 @@
 
 local Json = require("json")
 local Catalog = require("catalog")
+local Space = require("space")
 local utf8 = require("utf8")
 local APP_VERSION = require("version")
 local CATALOG_URL = os.getenv("KMP_CATALOG_URL") or ""
@@ -891,8 +892,64 @@ local function startDiagnostic()
     worker:start(PYTHON, DIAGNOSTIC_TOOL, GAME_DIR, CONF_DIR, DIAGNOSTIC_OUTPUT, APP_VERSION)
 end
 
+-- Nos testes, o espaço livre é simulado (false = cartão que não responde).
+local testFreeBytes = 1024 ^ 4
+local freeCache = {}
+
+-- Espaço livre no cartão de `path`. A tela de detalhes chama isto a cada quadro, então
+-- o valor fica guardado por alguns segundos; o download pede uma leitura nova.
+local function freeSpace(path, fresh)
+    if TEST_MODE then return testFreeBytes or nil end
+    if isWindows() then return nil end
+    local now = love.timer.getTime()
+    local cached = freeCache[path]
+    if not fresh and cached and now - cached.at < 5 then return cached.bytes end
+    local bytes = Space.free(path)
+    freeCache[path] = {bytes = bytes, at = now}
+    return bytes
+end
+
+-- Onde o download fica e onde o port é instalado.
+local function downloadTarget(game, peerOnly, updateMode)
+    local basePorts = sdPaths[currentSd]
+    local launchers = sdLaunchers[currentSd] or basePorts
+    local label = (sdLabels[currentSd] or "o cartão"):match("^(%S+)")
+    -- A atualização do Client fica onde o KMP.sh a procura, não no cartão de destino
+    -- dos ports; com cartões diferentes ela era preparada e nunca aplicada.
+    if game.isClientUpdate and CLIENT_BASE ~= "" then
+        basePorts = CLIENT_BASE
+        label = "o cartão do KMP"
+    end
+    if game.isClientUpdate then launchers = basePorts end
+    local directory = basePorts .. "/.kmp/torrents/" .. game.id
+    if game.isClientUpdate then
+        directory = basePorts .. "/.kmp/client-downloads/" .. game.infoHash:lower()
+    elseif updateMode then
+        directory = basePorts .. "/.kmp/updates/" .. game.id .. "-" .. game.infoHash:lower()
+    elseif peerOnly then
+        directory = basePorts .. "/.kmp/p2p-tests/" .. game.id .. "-" ..
+            tostring(os.time()) .. "-" .. tostring(math.floor(love.timer.getTime() * 1000))
+    end
+    return basePorts, launchers, directory, label
+end
+
+-- Antes de baixar: o cartão precisa caber o ZIP (menos o que já foi baixado) e a
+-- instalação. Devolve a mensagem de erro, ou nil se couber.
+local function spaceProblem(game, basePorts, directory, label)
+    local already = TEST_MODE and 0 or Space.used(directory)
+    return Space.check(freeSpace(basePorts, true), Space.required(game.sizeBytes, already), label)
+end
+
 local function startTorrentDownload(game, peerOnly, updateMode)
+    local basePorts, launchers, directory, label = downloadTarget(game, peerOnly, updateMode)
     if TEST_MODE then
+        local problem = spaceProblem(game, basePorts, directory, label)
+        if problem then
+            download.statusText = problem
+            download.statusColor = {1.0, 0.3, 0.3}
+            recordTestEvent("no_space", {id = game.id, message = problem})
+            return
+        end
         download.active = true
         download.game = game
         download.peerOnly = peerOnly == true
@@ -911,27 +968,9 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         download.statusColor = {1.0, 0.3, 0.3}
         return
     end
-    local basePorts = sdPaths[currentSd]
-    local launchers = sdLaunchers[currentSd] or basePorts
-    -- A atualização do Client fica onde o KMP.sh a procura, não no cartão de destino
-    -- dos ports; com cartões diferentes ela era preparada e nunca aplicada.
-    if game.isClientUpdate and CLIENT_BASE ~= "" then basePorts = CLIENT_BASE end
-    if game.isClientUpdate then launchers = basePorts end
-    local directory = basePorts .. "/.kmp/torrents/" .. game.id
-    if game.isClientUpdate then
-        directory = basePorts .. "/.kmp/client-downloads/" .. game.infoHash:lower()
-    elseif updateMode then
-        directory = basePorts .. "/.kmp/updates/" .. game.id .. "-" .. game.infoHash:lower()
-    elseif peerOnly then
-        directory = basePorts .. "/.kmp/p2p-tests/" .. game.id .. "-" ..
-            tostring(os.time()) .. "-" .. tostring(math.floor(love.timer.getTime() * 1000))
-    end
-    local df = io.popen("df -Pk " .. shellQuote(basePorts) .. " 2>/dev/null | tail -1")
-    local line = df and df:read("*l") or ""
-    if df then df:close() end
-    local availableKb = tonumber((line or ""):match("^%S+%s+%d+%s+%d+%s+(%d+)"))
-    if not availableKb or availableKb * 1024 < game.sizeBytes * 3 + 64 * 1024 * 1024 then
-        download.statusText = "Espaço insuficiente ou cartão indisponível."
+    local problem = spaceProblem(game, basePorts, directory, label)
+    if problem then
+        download.statusText = problem
         download.statusColor = {1.0, 0.3, 0.3}
         return
     end
@@ -959,6 +998,7 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         local Json = require("json")
         local Rpc = require("aria2_rpc")
         local Torrent = require("torrent")
+        local Space = require("space")
         local channel = love.thread.getChannel("torrent_event")
         local cancel = love.thread.getChannel("torrent_cancel")
         local function quote(value) return "'" .. tostring(value):gsub("'", "'\\''") .. "'" end
@@ -982,6 +1022,7 @@ local function startTorrentDownload(game, peerOnly, updateMode)
         local lastActivity = love.timer.getTime()
         local lastState = nil
         local lastPeers = love.timer.getTime()
+        local lastSpaceCheck = love.timer.getTime()
         while true do
             if love.timer.getTime() - lastPeers >= 60 then
                 backend:addPeers(gid, game)
@@ -1078,6 +1119,20 @@ local function startTorrentDownload(game, peerOnly, updateMode)
                 channel:push({kind = "done", updated = updateMode})
                 return
             else
+                -- O motor de downloads não avisa quando o cartão enche: o download só
+                -- para. Outro programa pode ter ocupado o espaço depois da conferência.
+                if state.totalBytes > 0 and love.timer.getTime() - lastSpaceCheck >= 15 then
+                    lastSpaceCheck = love.timer.getTime()
+                    local free = Space.free(directory)
+                    local missing = state.totalBytes - state.downloadedBytes
+                    if free and missing > 0 and free < missing + 16 * 1024 * 1024 then
+                        backend:stop(gid)
+                        fail("cartão cheio: faltam " .. Space.format(missing) ..
+                            " para terminar, livre " .. Space.format(free) ..
+                            ". Libere espaço e baixe de novo para continuar.")
+                        return
+                    end
+                end
                 if state.downloadedBytes > lastProgress or state.connections > 0 then
                     lastProgress = state.downloadedBytes
                     lastActivity = love.timer.getTime()
@@ -1341,6 +1396,7 @@ if TEST_MODE then
                 game = nil, statusText = "", statusColor = {0.55, 0.62, 0.72}, speedBps = 0}
             detailsSeed = {loading = false, found = false}
             testEvents = {}
+            testFreeBytes = 1024 ^ 4
             while love.thread.getChannel("torrent_cancel"):pop() do end
         end,
         setCatalog = function(items)
@@ -1350,6 +1406,7 @@ if TEST_MODE then
         setClientUpdate = function(item) clientUpdate = item end,
         setSshStatus = function(status) applySshStatus(status) end,
         setInstalledPorts = function(items) testInstalledPorts = items end,
+        setFreeBytes = function(bytes) testFreeBytes = bytes end,
         events = function() return testEvents end,
         snapshot = function()
             return {appState = appState, showMenu = showMenu, showSearch = showSearch,
@@ -2158,8 +2215,18 @@ local function drawDetailsPage(game)
     -- Faixa de informações, como numa página de loja.
     local versionValue = game.installed and game.installedVersion and game.updateAvailable and
         (tostring(game.installedVersion) .. " > " .. tostring(game.version)) or tostring(game.version or "-")
+    -- Sob o destino, o espaço livre; em vermelho se o port não couber.
+    local destinationLabel, destinationShort = "Destino", false
+    if not game.installed or game.updateAvailable then
+        local basePorts = downloadTarget(game, false, game.installed)
+        local free = freeSpace(basePorts)
+        if free then
+            destinationLabel = "Destino · " .. Space.format(free) .. " livres"
+            destinationShort = free < Space.required(game.sizeBytes, 0)
+        end
+    end
     local stats = {{versionValue, "Versão"}, {game.size or "-", "Tamanho"},
-        {game.license or "-", "Licença"}, {sdLabels[currentSd]:match("^(%S+)"), "Destino"}}
+        {game.license or "-", "Licença"}, {sdLabels[currentSd]:match("^(%S+)"), destinationLabel}}
     for index, stat in ipairs(stats) do
         local x = 24 + (index - 1) * 148
         if index > 1 then
@@ -2170,8 +2237,12 @@ local function drawDetailsPage(game)
         love.graphics.setColor(0.92, 0.94, 0.98)
         love.graphics.printf(ellipsize(fontItem, stat[1], 136), x + 6, 174, 136, "center")
         love.graphics.setFont(fontTiny)
-        love.graphics.setColor(0.48, 0.55, 0.66)
-        love.graphics.printf(stat[2], x + 6, 198, 136, "center")
+        if index == 4 and destinationShort then
+            love.graphics.setColor(1.0, 0.4, 0.4)
+        else
+            love.graphics.setColor(0.48, 0.55, 0.66)
+        end
+        love.graphics.printf(ellipsize(fontTiny, stat[2], 136), x + 6, 198, 136, "center")
     end
 
     local sectionY = 226
