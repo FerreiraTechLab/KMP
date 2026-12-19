@@ -132,7 +132,8 @@ def main() -> int:
     set_process_name("kmp-battery")
     parser = argparse.ArgumentParser()
     parser.add_argument("--rpc", required=True)
-    parser.add_argument("--secret", required=True)
+    parser.add_argument("--secret", default=os.environ.get("KMP_ARIA2_SECRET", ""),
+                        help="padrão: KMP_ARIA2_SECRET; evite passar na linha de comando")
     parser.add_argument("--threshold", type=int, default=30)
     parser.add_argument("--interval", type=int, default=15)
     parser.add_argument("--state", required=True, type=Path)

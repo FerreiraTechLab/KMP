@@ -22,6 +22,30 @@ class PortMapperTests(unittest.TestCase):
         self.assertEqual(MODULE.address_scope("8.8.8.8"), "public")
         self.assertEqual(MODULE.address_scope("2804:14d::1"), "public")
 
+    def test_upnp_control_must_stay_on_the_router(self):
+        import io
+        from unittest import mock
+
+        def description(control):
+            return io.BytesIO((
+                '<root xmlns="urn:schemas-upnp-org:device-1-0"><device><serviceList><service>'
+                '<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>'
+                '<controlURL>%s</controlURL></service></serviceList></device></root>' % control).encode())
+
+        location = "http://192.168.0.1:5000/rootDesc.xml"
+        for control, allowed in (("/ctl/IPConn", True), ("http://192.168.0.1:5000/ctl", True),
+                                 ("http://127.0.0.1:26801/jsonrpc", False),
+                                 ("http://8.8.8.8/ctl", False), ("https://192.168.0.1/ctl", False)):
+            with mock.patch.object(MODULE, "urlopen", return_value=description(control)):
+                if allowed:
+                    self.assertTrue(MODULE.upnp_service(location)[0].startswith("http://192.168.0.1:5000/"))
+                else:
+                    with self.assertRaisesRegex(ValueError, "fora do roteador"):
+                        MODULE.upnp_service(location)
+        for bad in ("http://127.0.0.1:5000/d.xml", "http://8.8.8.8/d.xml", "http://router.local/d.xml"):
+            with self.assertRaisesRegex(ValueError, "insegura"):
+                MODULE.upnp_service(bad)
+
     def test_default_gateway_uses_linux_little_endian_route(self):
         route = "Iface Destination Gateway Flags\neth0 00000000 0100A8C0 0003\n"
         with mock.patch.object(MODULE.Path, "read_text", return_value=route):

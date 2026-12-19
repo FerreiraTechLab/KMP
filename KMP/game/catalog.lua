@@ -122,6 +122,7 @@ local function normalizeV3(item, variant, firmwareUnverified)
         sizeBytes = download.sizeBytes, infoHash = download.infoHash,
         magnet = download.magnet, torrent = download.torrent,
         packageFile = download.packageFile, packageSha256 = download.sha256,
+        releaseSignature = download.releaseSignature,
         install = variant.install,
     }
 end
@@ -162,6 +163,13 @@ local function validateItem(item, ids, portIds, roots, requirePackageHash)
        (type(item.packageSha256) ~= "string" or #item.packageSha256 ~= 64 or
         not item.packageSha256:match("^[0-9a-f]+$")) then
         return nil, "packageSha256 inválido ou ausente"
+    end
+    -- Assinatura Ed25519 (64 bytes em base64) da chave de releases; o self_update.py a
+    -- exige nas atualizações do Client.
+    if item.releaseSignature ~= nil and
+       (type(item.releaseSignature) ~= "string" or #item.releaseSignature ~= 88 or
+        not item.releaseSignature:match("^[A-Za-z0-9+/]+==$")) then
+        return nil, "releaseSignature inválida"
     end
     if type(item.install) ~= "table" or not safeId(item.install.portId) or
        type(item.install.paths) ~= "table" or #item.install.paths == 0 then

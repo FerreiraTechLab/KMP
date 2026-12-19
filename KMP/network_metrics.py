@@ -136,7 +136,8 @@ def append_jsonl(path: Path, document: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rpc", required=True)
-    parser.add_argument("--secret", required=True)
+    parser.add_argument("--secret", default=os.environ.get("KMP_ARIA2_SECRET", ""),
+                        help="padrão: KMP_ARIA2_SECRET; evite passar na linha de comando")
     parser.add_argument("--scenario", required=True,
                         choices=("web-seed", "local-peer", "remote-peer", "no-seed", "nat-restricted"))
     parser.add_argument("--pid", type=int)

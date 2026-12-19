@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,6 +26,9 @@ PRESERVED = ("conf", "diagnostics", "peer.txt", "catalog-url.txt")
 MAX_FILES = 20_000
 MAX_UNPACKED = 512 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 1000
+# Chave Ed25519 das releases do KMP. A privada fica fora do GitHub, então quem tomar a
+# chave do catálogo (um secret do GitHub) ou uma conta não consegue mandar um Client falso.
+RELEASE_KEY = Path(__file__).resolve().parent / "release-signing.pub"
 
 
 def fsync_directory(path: Path) -> None:
@@ -132,6 +138,35 @@ def validate_archive(archive: zipfile.ZipFile, item: dict) -> list[tuple[zipfile
     return entries
 
 
+def release_statement(item: dict) -> bytes:
+    """A linha do SHA256SUMS.txt da release, que é o que a chave de releases assina."""
+    return ("%s  %s\n" % (item["packageSha256"], item["packageFile"])).encode("utf-8")
+
+
+def verify_release_signature(item: dict, release_key: Path = RELEASE_KEY) -> None:
+    encoded = item.get("releaseSignature")
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("atualização sem a assinatura da chave de releases")
+    try:
+        signature = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("assinatura da release inválida") from exc
+    if len(signature) != 64:
+        raise ValueError("assinatura da release inválida")
+    if not release_key.is_file():
+        raise ValueError("chave pública de releases ausente")
+    # Carregado pelo caminho: o atualizador externo (.kmp/client-updater.py) não fica ao
+    # lado do catalog_security.py, mas só o prepare, que roda de KMP/, passa por aqui.
+    spec = importlib.util.spec_from_file_location(
+        "kmp_catalog_security", Path(__file__).resolve().parent / "catalog_security.py")
+    security = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(security)
+    try:
+        security.verify_signature(release_statement(item), signature, release_key)
+    except security.VerificationError as exc:
+        raise ValueError("assinatura da release não confere") from exc
+
+
 def copy_external_updater(base: Path, source: Path) -> None:
     destination = base / EXTERNAL_UPDATER
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +179,8 @@ def copy_external_updater(base: Path, source: Path) -> None:
     fsync_directory(destination.parent)
 
 
-def prepare(package: Path, base: Path, item: dict, updater_source: Path | None = None) -> Path:
+def prepare(package: Path, base: Path, item: dict, updater_source: Path | None = None,
+            release_key: Path = RELEASE_KEY) -> Path:
     base = base.resolve()
     package = package.resolve()
     validate_item(item)
@@ -152,6 +188,7 @@ def prepare(package: Path, base: Path, item: dict, updater_source: Path | None =
         raise ValueError("arquivo de atualização ausente ou inesperado")
     if sha256_file(package) != item["packageSha256"]:
         raise ValueError("SHA-256 da atualização não confere")
+    verify_release_signature(item, release_key)
     state = base / STATE_DIR
     if state.is_symlink():
         raise ValueError("diretório de atualização inválido")

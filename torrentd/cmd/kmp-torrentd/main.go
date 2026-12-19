@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +31,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const version = "0.2.10"
+const version = "0.2.11"
 
 type rpcRequest struct {
 	JSONRPC string            `json:"jsonrpc"`
@@ -94,7 +95,7 @@ func main() {
 	var listenPort, connsPerTorrent, halfOpenPerTorrent, memoryLimitMiB int
 	var localDiscovery bool
 	flag.StringVar(&rpcAddr, "rpc-listen", "127.0.0.1:26801", "endereço local da API JSON-RPC")
-	flag.StringVar(&secret, "rpc-secret", "", "segredo da API JSON-RPC")
+	flag.StringVar(&secret, "rpc-secret", "", "segredo da API JSON-RPC (prefira a variável KMP_RPC_SECRET)")
 	flag.StringVar(&stateDir, "state-dir", "./state", "diretório de estado")
 	flag.StringVar(&dataDir, "data-dir", "./downloads", "diretório padrão dos downloads")
 	flag.IntVar(&listenPort, "listen-port", 6881, "porta TCP/UDP do BitTorrent")
@@ -113,8 +114,14 @@ func main() {
 	if memoryLimitMiB > 0 {
 		debug.SetMemoryLimit(int64(memoryLimitMiB) << 20)
 	}
+	// A linha de comando de um processo fica visível para qualquer programa do console
+	// (ps, /proc/<pid>/cmdline); o ambiente, só para o próprio usuário e o root.
 	if secret == "" {
-		log.Fatal("--rpc-secret é obrigatório")
+		secret = os.Getenv("KMP_RPC_SECRET")
+	}
+	_ = os.Unsetenv("KMP_RPC_SECRET")
+	if secret == "" {
+		log.Fatal("informe o segredo da API em KMP_RPC_SECRET ou --rpc-secret")
 	}
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		log.Fatal(err)
@@ -217,7 +224,7 @@ func (d *daemon) serveRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var token string
-	if err := json.Unmarshal(params[0], &token); err != nil || token != "token:"+d.secret {
+	if err := json.Unmarshal(params[0], &token); err != nil || !validToken(token, d.secret) {
 		d.writeError(w, req.ID, 1, "token RPC inválido")
 		return
 	}
@@ -227,6 +234,12 @@ func (d *daemon) serveRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+}
+
+// Comparação em tempo constante: o tempo da resposta não revela quantos caracteres
+// do token estavam certos.
+func validToken(token, secret string) bool {
+	return subtle.ConstantTimeCompare([]byte(token), []byte("token:"+secret)) == 1
 }
 
 func (d *daemon) writeError(w http.ResponseWriter, id json.RawMessage, code int, message string) {

@@ -103,6 +103,7 @@ local catalogTrust = {
 }
 local diagnostic = {active = false, ok = false, message = "", path = ""}
 local communityEnabled = true
+local communityStorageMb = 4096
 local testEvents = {}
 local testInstalledPorts = nil
 
@@ -116,11 +117,28 @@ end
 local function readCommunitySetting()
     local handle = io.open(COMMUNITY_SETTINGS, "r")
     if not handle then return true end
+    -- Como no KMP.sh (sed | tail -n 1), vale a última linha de cada chave.
+    local enabled = true
     for line in handle:lines() do
-        if line:match("^community_node=0%s*$") then handle:close(); return false end
-        if line:match("^community_node=1%s*$") then handle:close(); return true end
+        if line:match("^community_node=0%s*$") then enabled = false end
+        if line:match("^community_node=1%s*$") then enabled = true end
+        local mb = line:match("^community_storage_mb=(%d+)%s*$")
+        if mb then communityStorageMb = tonumber(mb) end
     end
-    handle:close(); return true
+    handle:close(); return enabled
+end
+
+-- O nó comunitário vem ligado; quem abre o menu precisa saber o que ele faz antes de decidir.
+local function communityExplanation()
+    local gb = communityStorageMb / 1024
+    local size = gb >= 1 and (string.format("%.0f GB", gb)) or (tostring(communityStorageMb) .. " MB")
+    if communityEnabled then
+        return "Ativo: baixa ports do catálogo em segundo plano (até " .. size ..
+            " no cartão) e os envia a outros jogadores pela sua internet. Pausa com bateria baixa. " ..
+            "Desative se a internet ou o espaço forem limitados."
+    end
+    return "Inativo: o KMP só compartilha os ports que você instalou. Ative para ajudar a " ..
+        "distribuir o catálogo (usa até " .. size .. " no cartão e a sua internet)."
 end
 
 local function toggleCommunity()
@@ -135,13 +153,16 @@ local function toggleCommunity()
         return
     end
     local action = communityEnabled and "disable" or "enable"
-    local command = string.format("%q %q %q --settings %q --catalog %q --directory %q --rpc %q --secret %q",
+    -- O segredo chega pelo ambiente (KMP_ARIA2_SECRET), não pela linha de comando.
+    local command = string.format("%q %q %q --settings %q --catalog %q --directory %q --rpc %q",
         PYTHON, COMMUNITY_CONTROL, action, COMMUNITY_SETTINGS, CATALOG_ACTIVE,
-        COMMUNITY_DIRECTORY, RPC_ENDPOINT, RPC_SECRET)
+        COMMUNITY_DIRECTORY, RPC_ENDPOINT)
     local ok = os.execute(command)
     if ok == true or ok == 0 then
         communityEnabled = not communityEnabled
-        syncStatus = communityEnabled and "Nó comunitário ativado." or "Nó comunitário desativado."
+        syncStatus = communityEnabled and
+            "Nó comunitário ativado: o KMP vai ajudar a distribuir o catálogo." or
+            "Nó comunitário desativado: só os ports instalados seguem compartilhados."
     else
         syncStatus = "Falha ao alterar o nó comunitário."
     end
@@ -501,7 +522,7 @@ function startSync()
                 " --sources " .. quote(sources) .. " --public-key " .. quote(publicKey) ..
                 " --state " .. quote(state) .. " --pending " .. quote(pending) ..
                 " --downloads " .. quote(downloads) .. " --active " .. quote(active) ..
-                " --rpc " .. quote(endpoint) .. " --secret " .. quote(secret) ..
+                " --rpc " .. quote(endpoint) ..
                 " > " .. quote(resultPath) .. " 2>&1"
             local result = os.execute(command)
             local ok = result == true or result == 0
@@ -1180,6 +1201,14 @@ function startDownload(game, peerOnly, updateMode)
     if game.downloadRevocation and game.downloadRevocation.action == "block-install" then
         download.statusText = "Instalação bloqueada: " .. tostring(game.downloadRevocation.reason)
         download.statusColor = {1.0, 0.3, 0.3}
+        return
+    end
+    -- Sem a assinatura da chave de releases, o self_update.py recusaria o pacote no fim;
+    -- melhor não baixar 15 MB para nada.
+    if game.isClientUpdate and not game.releaseSignature then
+        download.statusText = "Atualização do KMP sem assinatura da release; não instalada."
+        download.statusColor = {1.0, 0.3, 0.3}
+        if TEST_MODE then recordTestEvent("client_update_unsigned", {id = game.id}) end
         return
     end
     -- O autor não listou este firmware: pergunta antes de baixar. Atualizações de um port
@@ -2665,6 +2694,15 @@ function love.draw()
             love.graphics.setColor(0.45, 0.52, 0.62)
             love.graphics.setFont(fontSub)
             love.graphics.printf("A: Confirmar   B: Voltar", 170, 421, 300, "center")
+
+            if menuSelected == 7 then
+                -- Faixa opaca: o rodapé da loja aparece por baixo do véu do menu.
+                love.graphics.setColor(0.06, 0.09, 0.13, 1)
+                love.graphics.rectangle("fill", 0, 437, 640, 43)
+                love.graphics.setColor(0.78, 0.84, 0.92)
+                love.graphics.setFont(fontTiny)
+                love.graphics.printf(communityExplanation(), 20, 440, 600, "center")
+            end
         end
 
         if showSearch then

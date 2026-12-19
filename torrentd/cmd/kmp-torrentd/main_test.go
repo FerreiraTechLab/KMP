@@ -286,3 +286,17 @@ func TestAddPeersConnectsAnExistingTorrent(t *testing.T) {
 		}
 	}
 }
+
+func TestValidTokenNeedsTheExactSecret(t *testing.T) {
+	for _, tc := range []struct {
+		token string
+		ok    bool
+	}{
+		{"token:abc123", true}, {"token:abc12", false}, {"token:abc1234", false},
+		{"abc123", false}, {"", false}, {"token:ABC123", false},
+	} {
+		if got := validToken(tc.token, "abc123"); got != tc.ok {
+			t.Errorf("validToken(%q) = %v, esperado %v", tc.token, got, tc.ok)
+		}
+	}
+}

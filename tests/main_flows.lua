@@ -190,8 +190,18 @@ assert(api.snapshot().showMenu)
 
 -- O Client baixa a própria atualização e pede confirmação antes de sair.
 api.reset()
+-- Sem a assinatura da chave de releases, a atualização nem é baixada.
+api.reset()
+api.setClientUpdate(game({id = "kmp-client", name = "KMP Client", version = "9.0",
+    isClientUpdate = true, install = {portId = "kmp-client", paths = {"KMP.sh", "KMP/"}}}))
+openMenuItem(5)
+assert(event("client_update_unsigned") and not event("client_update") and
+    not api.snapshot().downloadActive)
+
+api.reset()
 local client = game({id = "kmp-client", name = "KMP Client", version = "9.0",
-    isClientUpdate = true, install = {portId = "kmp-client", paths = {"KMP.sh", "KMP/"}}})
+    isClientUpdate = true, releaseSignature = string.rep("A", 86) .. "==",
+    install = {portId = "kmp-client", paths = {"KMP.sh", "KMP/"}}})
 api.setClientUpdate(client)
 openMenuItem(5)
 assert(event("client_update") and api.snapshot().downloadActive)

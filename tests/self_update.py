@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import subprocess
 import importlib.util
 import json
 from pathlib import Path
@@ -11,6 +13,24 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("self_update", ROOT / "KMP/self_update.py")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+
+def make_key(directory):
+    """Par Ed25519 de teste, no lugar da chave de releases (que fica fora do repositório)."""
+    private, public = Path(directory) / "release.key", Path(directory) / "release.pub"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(private)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return private, public
+
+
+def sign(private, data, directory):
+    message, signature = Path(directory) / "message", Path(directory) / "message.sig"
+    message.write_bytes(data)
+    subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(private),
+                    "-in", str(message), "-out", str(signature)], check=True)
+    return base64.b64encode(signature.read_bytes()).decode()
 
 
 class SelfUpdateTest(unittest.TestCase):
@@ -40,12 +60,59 @@ class SelfUpdateTest(unittest.TestCase):
             "packageSha256": hashlib.sha256(self.package.read_bytes()).hexdigest(),
             "install": {"portId": "kmp-client", "paths": ["KMP.sh", "KMP/"]},
         }
+        self.keys = Path(self.temporary.name) / "keys"
+        self.keys.mkdir()
+        self.private_key, self.public_key = make_key(self.keys)
+        self.sign_item()
+
+    def sign_item(self, private=None):
+        self.item["releaseSignature"] = sign(private or self.private_key,
+                                             MODULE.release_statement(self.item), self.keys)
 
     def tearDown(self):
         self.temporary.cleanup()
 
     def prepare(self):
-        return MODULE.prepare(self.package, self.base, self.item, ROOT / "KMP/self_update.py")
+        return MODULE.prepare(self.package, self.base, self.item, ROOT / "KMP/self_update.py",
+                              self.public_key)
+
+    def assert_refused(self, message):
+        with self.assertRaisesRegex(ValueError, message):
+            self.prepare()
+        self.assertFalse((self.base / ".kmp/client-update/pending.json").exists())
+        self.assertEqual((self.base / "KMP/version.txt").read_text().strip(), "1.0")
+
+    def test_refuses_update_without_release_signature(self):
+        del self.item["releaseSignature"]
+        self.assert_refused("sem a assinatura")
+
+    def test_refuses_signature_from_another_key(self):
+        other, _ = make_key(Path(self.temporary.name))
+        self.sign_item(other)
+        self.assert_refused("não confere")
+
+    def test_refuses_signature_of_another_package(self):
+        signed = dict(self.item, packageSha256="0" * 64)
+        self.item["releaseSignature"] = sign(self.private_key, MODULE.release_statement(signed),
+                                             self.keys)
+        self.assert_refused("não confere")
+
+    def test_refuses_malformed_signature(self):
+        self.item["releaseSignature"] = "não é base64"
+        self.assert_refused("inválida")
+        self.item["releaseSignature"] = base64.b64encode(b"x" * 63).decode()
+        self.assert_refused("inválida")
+
+    def test_real_release_signature_verifies_with_bundled_key(self):
+        # A assinatura de verdade do SHA256SUMS.txt da release 0.2.67.
+        sums = (ROOT / "tests/fixtures/client-v0.2.67-SHA256SUMS.txt").read_text()
+        digest, name = sums.split()
+        item = {"packageSha256": digest, "packageFile": name, "releaseSignature": base64.b64encode(
+            (ROOT / "tests/fixtures/client-v0.2.67-SHA256SUMS.txt.sig").read_bytes()).decode()}
+        self.assertEqual(MODULE.release_statement(item).decode(), sums)
+        MODULE.verify_release_signature(item)
+        with self.assertRaisesRegex(ValueError, "não confere"):
+            MODULE.verify_release_signature(dict(item, packageFile="KMP-v0.2.68.zip"))
 
     def test_prepare_apply_and_preserve_runtime_data(self):
         pending = self.prepare()

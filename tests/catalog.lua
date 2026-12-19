@@ -78,6 +78,11 @@ client.packageFile = "KMP-v0.2.32.zip"
 client.install = {portId = "kmp-client", paths = {"KMP.sh", "KMP/"}}
 local clientItems = assert(Catalog.validate({schemaVersion = 1, items = {client}}))
 assert(clientItems[1].id == "kmp-client")
+client.releaseSignature = string.rep("A", 86) .. "=="
+assert(Catalog.validate({schemaVersion = 1, items = {client}})[1].releaseSignature == client.releaseSignature)
+client.releaseSignature = "curta=="
+assert(Catalog.validate({schemaVersion = 1, items = {client}}) == nil)
+client.releaseSignature = nil
 client.install.paths = {"KMP/"}
 assert(Catalog.validate({schemaVersion = 1, items = {client}}) == nil)
 

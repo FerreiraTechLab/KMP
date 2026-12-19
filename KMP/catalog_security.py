@@ -361,6 +361,14 @@ def _validate_v3_catalog(document: dict, sequence: int) -> None:
             package = download.get("packageFile")
             if not _safe_path(package) or "/" in package or not package.lower().endswith(".zip"):
                 raise VerificationError(context + "packageFile inválido")
+            release_signature = download.get("releaseSignature")
+            if release_signature is not None:
+                try:
+                    signature_bytes = base64.b64decode(release_signature, validate=True)
+                except (binascii.Error, ValueError, TypeError) as exc:
+                    raise VerificationError(context + "releaseSignature inválida") from exc
+                if len(signature_bytes) != 64:
+                    raise VerificationError(context + "releaseSignature inválida")
             try:
                 torrent = base64.b64decode(download.get("torrent"), validate=True)
             except (binascii.Error, ValueError, TypeError) as exc:

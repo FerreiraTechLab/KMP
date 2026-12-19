@@ -383,7 +383,8 @@ def main() -> int:
     sync_parser.add_argument("--downloads", required=True, type=Path)
     sync_parser.add_argument("--active", required=True, type=Path)
     sync_parser.add_argument("--rpc", required=True)
-    sync_parser.add_argument("--secret", required=True)
+    sync_parser.add_argument("--secret", default=os.environ.get("KMP_ARIA2_SECRET", ""),
+                        help="padrão: KMP_ARIA2_SECRET; evite passar na linha de comando")
     status_parser = subparsers.add_parser("status")
     status_parser.add_argument("--sources", required=True, type=Path)
     status_parser.add_argument("--public-key", required=True, type=Path)

@@ -97,9 +97,18 @@ def ssdp_locations(timeout: float = 2.0) -> list[str]:
     return locations
 
 
+def router_address(host: str | None) -> bool:
+    """Um roteador da rede local: endereço privado, mas nunca o próprio console."""
+    try:
+        value = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address_scope(host) == "private" and not value.is_loopback and not value.is_unspecified
+
+
 def upnp_service(location: str) -> tuple[str, str]:
     parsed = urlsplit(location)
-    if parsed.scheme != "http" or not parsed.hostname or address_scope(parsed.hostname) != "private":
+    if parsed.scheme != "http" or not router_address(parsed.hostname):
         raise ValueError("descrição UPnP insegura")
     with urlopen(Request(location, headers={"User-Agent": "KMP/0.2 UPnP"}), timeout=3) as response:
         document = ET.fromstring(response.read(1024 * 1024))
@@ -109,7 +118,13 @@ def upnp_service(location: str) -> tuple[str, str]:
         values = {child.tag.rsplit("}", 1)[-1]: child.text or "" for child in service}
         service_type = values.get("serviceType", "")
         if any(name in service_type for name in SERVICES) and values.get("controlURL"):
-            return urljoin(location, values["controlURL"]), service_type
+            control = urljoin(location, values["controlURL"])
+            # Qualquer aparelho da rede responde ao SSDP. O endereço de controle precisa ficar
+            # no mesmo roteador da descrição, senão um aparelho malicioso faria o console
+            # mandar pedidos para outro endereço (um serviço local, por exemplo).
+            if urlsplit(control).scheme != "http" or urlsplit(control).hostname != parsed.hostname:
+                raise ValueError("controle UPnP fora do roteador")
+            return control, service_type
     raise ValueError("serviço de gateway UPnP ausente")
 
 

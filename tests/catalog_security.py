@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -147,6 +148,16 @@ class CatalogSecurityTest(unittest.TestCase):
         }]
         with self.assertRaisesRegex(SECURITY.VerificationError, "bloqueado"):
             SECURITY.validate_catalog_document(document, document["sequence"])
+
+    def test_catalog_v3_release_signature_is_validated(self):
+        document = json.loads((ROOT / "contract-examples/catalog-v3.json").read_text())
+        download = document["items"][0]["release"]["variants"][0]["download"]
+        download["releaseSignature"] = base64.b64encode(b"s" * 64).decode()
+        SECURITY.validate_catalog_document(document, document["sequence"])
+        for invalid in ("não é base64", base64.b64encode(b"s" * 63).decode(), 64):
+            download["releaseSignature"] = invalid
+            with self.assertRaisesRegex(SECURITY.VerificationError, "releaseSignature"):
+                SECURITY.validate_catalog_document(document, document["sequence"])
 
     def test_catalog_v3_seed_nodes_extension_is_validated(self):
         document = json.loads((ROOT / "contract-examples/catalog-v3.json").read_text())

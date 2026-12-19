@@ -2,6 +2,7 @@
 """Add approved catalogue packages to the existing KMP BitTorrent daemon."""
 
 import argparse, base64, json, re
+import os
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -111,7 +112,8 @@ def main():
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--rpc", required=True)
-    parser.add_argument("--secret", required=True)
+    parser.add_argument("--secret", default=os.environ.get("KMP_ARIA2_SECRET", ""),
+                        help="padrão: KMP_ARIA2_SECRET; evite passar na linha de comando")
     parser.add_argument("--limit-mb", type=int, default=4096)
     args = parser.parse_args()
     if args.limit_mb < 64:

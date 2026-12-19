@@ -7,6 +7,29 @@
 - Na primeira execução, o cliente copia essa chave para
   `conf/catalog/trusted-key.pem`. Depois disso, usa sempre a cópia persistente.
 
+## Segunda assinatura nas atualizações do Client
+
+Uma atualização do Client roda como root em todos os consoles. Por isso, a partir
+da 0.2.68, o Client só aceita uma atualização que traga também a assinatura da
+**chave de releases**, que fica offline, fora do GitHub
+(`~/.config/kmp-release-signing/`). Assim, quem conseguir só a chave do catálogo
+não consegue publicar um Client falso. Os ports continuam dependendo só da chave
+do catálogo.
+
+- A chave pública fica em `KMP/release-signing.pub`, igual à do repositório
+  KMP-releases.
+- A assinatura é a do `SHA256SUMS.txt` da release, feita por
+  `tools/sign-release-sums.sh`. O conteúdo assinado é a linha
+  `<sha256>  KMP-vX.Y.Z.zip` seguida de uma quebra de linha.
+- No catálogo, essa assinatura vai em base64 no campo
+  `releaseSignature` do `download` do item `kmp-client`. Portanto, assine o
+  `SHA256SUMS.txt` **antes** de montar o snapshot.
+- Sem esse campo, ou com uma assinatura que não confere, o Client não baixa a
+  atualização, e o `self_update.py` a recusa antes de preparar qualquer arquivo.
+
+Trocar a chave de releases exige uma versão do Client com a chave pública nova,
+assinada ainda com a chave antiga.
+
 ## Armazenamento e backup
 
 A chave privada oficial não deve ficar no repositório, no GitHub Pages, no nó

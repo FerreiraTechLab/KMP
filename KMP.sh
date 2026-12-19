@@ -270,7 +270,7 @@ if [ "$community_enabled" = "1" ] && [ -n "$KMP_PYTHON" ] &&
   "$KMP_PYTHON" "$GAMEDIR/community_node.py" \
     --catalog "$CONFDIR/catalog/active.json" \
     --directory "$CONFDIR/community/packages" \
-    --rpc "$KMP_ARIA2_RPC" --secret "$KMP_ARIA2_SECRET" \
+    --rpc "$KMP_ARIA2_RPC" \
     --limit-mb "$community_limit" >> "$CONFDIR/daemon/community.log" 2>&1 || true
 fi
 # Warn when the console exposes SSH with the firmware's default password. The check runs in

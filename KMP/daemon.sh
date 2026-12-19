@@ -141,10 +141,13 @@ start_monitor() {
   stop_monitor
   seed_threshold=$(read_setting seed_battery_min 30)
   case "$seed_threshold" in ''|*[!0-9]*) seed_threshold=30 ;; esac
+  # Exportado só enquanto o processo nasce: `VAR=x funcao` não exporta no sh do BusyBox.
+  export KMP_ARIA2_SECRET="$rpc_secret"
   detached "$python_binary" "$monitor_script" --rpc "http://127.0.0.1:${rpc_port}/jsonrpc" \
-    --secret "$rpc_secret" --threshold "$seed_threshold" \
+    --threshold "$seed_threshold" \
     --state "$state_dir/battery-paused.json" \
     >> "$monitor_log_file" 2>&1 < /dev/null &
+  unset KMP_ARIA2_SECRET
   printf '%s\n' "$!" > "$monitor_pid_file"
 }
 
@@ -208,17 +211,20 @@ case "$command_name" in
       case "$memory_kb" in ''|*[!0-9]*) memory_limit=0 ;; *) [ "$memory_kb" -le 1572864 ] && memory_limit=192 || memory_limit=0 ;; esac
     fi
     case "$memory_limit" in ''|*[!0-9]*) memory_limit=0 ;; esac
+    # O segredo não vai na linha de comando, que qualquer programa do console lê com ps.
     if is_kmp_torrentd; then
+      export KMP_RPC_SECRET="$rpc_secret"
       detached "$aria2_binary" \
-        --rpc-listen="127.0.0.1:${rpc_port}" --rpc-secret="$rpc_secret" \
+        --rpc-listen="127.0.0.1:${rpc_port}" \
         --state-dir="$state_dir/torrentd" --data-dir="$download_dir" \
         --listen-port="$listen_port" --upload-limit="$upload_limit" \
         --download-limit="$download_limit" --memory-limit="$memory_limit" \
         < /dev/null >> "$log_file" 2>&1 &
     else
-      detached "$aria2_binary" \
+      (umask 077; printf 'rpc-secret=%s\n' "$rpc_secret" > "$state_dir/aria2-rpc.conf")
+      detached "$aria2_binary" --conf-path="$state_dir/aria2-rpc.conf" \
         --enable-rpc=true --rpc-listen-all=false \
-        --rpc-listen-port="$rpc_port" --rpc-secret="$rpc_secret" \
+        --rpc-listen-port="$rpc_port" \
         --input-file="$session_file" --save-session="$session_file" \
         --save-session-interval=30 --force-save=true \
         --continue=true --auto-file-renaming=false --file-allocation=none \
@@ -229,6 +235,7 @@ case "$command_name" in
         --console-log-level=warn < /dev/null >> "$log_file" 2>&1 &
     fi
     daemon_pid=$!
+    unset KMP_RPC_SECRET
     printf '%s\n' "$daemon_pid" > "$pid_file"
     sleep 1
     for _attempt in 1 2 3 4 5; do
