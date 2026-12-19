@@ -190,9 +190,12 @@ class Aria2:
         data.mkdir(parents=True, exist_ok=True)
         session = self.root / "session.txt"
         session.touch(mode=0o600, exist_ok=True)
+        # O segredo da API não vai na linha de comando, que qualquer usuário da máquina
+        # lê no ps: o kmp-torrentd 0.2.11 o lê de KMP_RPC_SECRET e o aria2 de um arquivo 0600.
+        environment = dict(os.environ)
         if Path(self.binary).name == "kmp-torrentd":
+            environment["KMP_RPC_SECRET"] = self.secret
             arguments = [self.binary, f"--rpc-listen=127.0.0.1:{self.rpc_port}",
-                         f"--rpc-secret={self.secret}",
                          f"--state-dir={self.root / 'torrentd'}", f"--data-dir={data}",
                          f"--listen-port={self.listen_port}", "--upload-limit=0",
                          # O nó público só apresenta (BEP 55) peers conectados a ele ao
@@ -202,8 +205,12 @@ class Aria2:
                          # PEX e conexões diretas, que continuam ativos.
                          "--local-discovery=false"]
         else:
-            arguments = [self.binary, "--enable-rpc=true", "--rpc-listen-all=false",
-                         f"--rpc-listen-port={self.rpc_port}", f"--rpc-secret={self.secret}",
+            config = self.root / "aria2-rpc.conf"
+            descriptor = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                handle.write(f"rpc-secret={self.secret}\n")
+            arguments = [self.binary, f"--conf-path={config}", "--enable-rpc=true",
+                         "--rpc-listen-all=false", f"--rpc-listen-port={self.rpc_port}",
                          f"--dir={data}", f"--input-file={session}",
                          f"--save-session={session}", "--save-session-interval=30",
                          "--force-save=true", "--continue=true", "--auto-file-renaming=false",
@@ -214,7 +221,7 @@ class Aria2:
                          "--max-overall-upload-limit=0", "--max-concurrent-downloads=100",
                          "--console-log-level=warn", f"--log={self.root / 'aria2.log'}",
                          "--log-level=notice"]
-        self.process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, env=environment)
         for _ in range(50):
             if self.process.poll() is not None:
                 raise RuntimeError("daemon BitTorrent encerrou durante a inicialização")
